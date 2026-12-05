@@ -1,0 +1,28 @@
+[package]
+name = "lz-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "4-suite benchmark harness for lz (transform vs LZ4/ZXC, pluggable Stage-3 matrix, 3D Pareto PVLZ vs Zstd/LZ4, and 4 KiB random-access RLZ/columnar)"
+
+[dependencies]
+lz = { path = ".." }
+lz4_flex = "0.13"
+pivco = { version = "0.1.0-unstable.1", features = ["std"] }
+zstd = "0.13"
+zxc-compress = "1.0"
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+needless_range_loop = "allow"
+too_many_lines = "allow"
