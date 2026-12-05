@@ -17,7 +17,8 @@ use hegel::generators as gs;
 use hegel::{Database, HealthCheck, Hegel, Settings, TestCase};
 use lz::rlz::{PAGE_SIZE, RlzArchive, RlzMode, RlzScratch};
 use lz::transform::{
-    LzStreamsBuf, MatchMode, Prefilter, StreamData, StreamKind, execute, execute_with, split_into,
+    LzStreamsBuf, LzStreamsRef, MatchMode, Prefilter, StreamData, StreamKind, execute,
+    execute_with, split_into,
 };
 use lz::{Level, LzPivcoDecoder, compress, decompress, decompress_into, decompressed_len};
 
@@ -161,7 +162,8 @@ fn draw_diverse_bytes(tc: &TestCase, max_len: usize) -> Vec<u8> {
 #[test]
 fn prop_pvlz_roundtrip_all_levels() {
     Hegel::new(|tc: TestCase| {
-        let input = draw_diverse_bytes(&tc, 32_768);
+        // Draw up to 80 KiB so inputs cross the 65,536-byte unchecked-offset fast-path transition.
+        let input = draw_diverse_bytes(&tc, 80_000);
         let mut dec = LzPivcoDecoder::new();
         let mut exact_out = vec![0u8; input.len()];
         let mut sentinel_out = vec![0xA5u8; input.len() + 32];
@@ -212,7 +214,8 @@ fn prop_transform_split_execute_and_prefilters() {
     ];
 
     Hegel::new(|tc: TestCase| {
-        let input = draw_diverse_bytes(&tc, 32_768);
+        // Draw up to 80 KiB so inputs cross the 65,536-byte unchecked-offset fast-path transition.
+        let input = draw_diverse_bytes(&tc, 80_000);
         let mode = modes[tc.draw(
             gs::integers::<usize>()
                 .min_value(0)
@@ -265,19 +268,19 @@ fn prop_transform_split_execute_and_prefilters() {
             |kind, scratch| match kind {
                 StreamKind::Literals => {
                     scratch.resize(lit_len, 0);
-                    pivco::decompress_bytes_into(&lit_wire, scratch)?;
-                    Ok(StreamData::Decoded)
+                    let n = pivco::decompress_bytes_into(&lit_wire, scratch)?;
+                    Ok(StreamData::Decoded(n))
                 }
                 StreamKind::Tokens => {
                     scratch.resize(num_seqs, 0);
-                    pivco::decompress_bytes_into(&tok_wire, scratch)?;
-                    Ok(StreamData::Decoded)
+                    let n = pivco::decompress_bytes_into(&tok_wire, scratch)?;
+                    Ok(StreamData::Decoded(n))
                 }
                 StreamKind::OffsetsLo => Ok(StreamData::Borrowed(lo_raw)),
                 StreamKind::OffsetsHi => {
                     scratch.resize(num_seqs, 0);
-                    pivco::decompress_bytes_into(&hi_wire, scratch)?;
-                    Ok(StreamData::Decoded)
+                    let n = pivco::decompress_bytes_into(&hi_wire, scratch)?;
+                    Ok(StreamData::Decoded(n))
                 }
                 StreamKind::ExtraLit => Ok(StreamData::Borrowed(ex_lit_raw)),
                 StreamKind::ExtraMl => Ok(StreamData::Borrowed(ex_ml_raw)),
@@ -298,7 +301,8 @@ fn prop_transform_split_execute_and_prefilters() {
 #[test]
 fn prop_rlz_roundtrip_and_random_pages() {
     Hegel::new(|tc: TestCase| {
-        let input = draw_diverse_bytes(&tc, 32_768);
+        // Draw up to 80 KiB so inputs cross the 65,536-byte unchecked-offset fast-path transition.
+        let input = draw_diverse_bytes(&tc, 80_000);
         let mut query_rng = tc.draw(gs::integers::<u64>());
 
         for mode in [RlzMode::RawPak, RlzMode::PivcoPh] {
@@ -436,7 +440,65 @@ fn prop_malformed_inputs_never_panic() {
                 }
             }
         }
+
+        // 4. Independently generated arbitrary/corrupt `LzStreamsRef` columns with boundary-sized
+        //    destinations (including 580/581B fast-path threshold and > 65,536B unchecked-offset).
+        let num_seqs = tc.draw(gs::integers::<usize>().min_value(0).max_value(256));
+        let literals = tc.draw(gs::binary().max_size(1024));
+        let tokens = tc.draw(gs::binary().min_size(num_seqs).max_size(num_seqs));
+        let offsets_lo = tc.draw(gs::binary().min_size(num_seqs).max_size(num_seqs));
+        let offsets_hi = tc.draw(gs::binary().min_size(num_seqs).max_size(num_seqs));
+        let extra_lit = tc.draw(gs::binary().max_size(128));
+        let extra_ml = tc.draw(gs::binary().max_size(128));
+        let corrupt_streams = LzStreamsRef {
+            literals: &literals,
+            tokens: &tokens,
+            offsets_lo: &offsets_lo,
+            offsets_hi: &offsets_hi,
+            extra_lit: &extra_lit,
+            extra_ml: &extra_ml,
+            num_seqs,
+        };
+        let dst_len = [
+            0usize,
+            16,
+            580,
+            581,
+            606,
+            1024,
+            tc.draw(gs::integers::<usize>().min_value(0).max_value(2048)),
+        ][tc.draw(gs::integers::<usize>().min_value(0).max_value(6))];
+        let mut corrupt_dst = vec![0u8; dst_len];
+        let _ = execute(corrupt_streams, &mut corrupt_dst);
     })
     .settings(hegel_settings())
     .run();
+}
+
+#[test]
+fn transform_crosses_64k_unchecked_offset_boundary() {
+    // Deterministic > 65,536-byte test exercising both `CHECK_OFF = true` and `CHECK_OFF = false`
+    // transitions in `transform::execute`, including Optimal scratch reuse across blocks.
+    let mut input_a = Vec::with_capacity(80_000);
+    for i in 0u32..2_000 {
+        input_a.extend_from_slice(
+            format!("{{\"seq\":{i},\"tag\":\"alpha_{}\",\"ok\":true}}\n", i % 19).as_bytes(),
+        );
+    }
+    assert!(input_a.len() > 65_536);
+
+    let mut st = 0x1234_5678_9ABC_DEF0u64;
+    let input_b: Vec<u8> = (0..70_000)
+        .map(|_| (splitmix64(&mut st) & 0xFF) as u8)
+        .collect();
+
+    let mut buf = LzStreamsBuf::new();
+    for mode in [MatchMode::Fast, MatchMode::Balanced, MatchMode::Optimal] {
+        for input in [&input_a, &input_b] {
+            split_into(input, mode, &mut buf);
+            let mut out = vec![0u8; input.len()];
+            execute(buf.as_ref(), &mut out).expect("execute > 64 KiB must succeed");
+            assert_eq!(out, *input, "mismatch on {mode:?} (len = {})", input.len());
+        }
+    }
 }

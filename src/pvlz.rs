@@ -2055,9 +2055,9 @@ unsafe fn unpack_pvlz_col_batch16(
                 let i = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let extra = read_col_varbyte_ptr(extra_ll_p, extra_ll_end)?;
-                *lls.get_unchecked_mut(i) = 15 + extra;
-                batch_lit += extra as usize;
-                batch_out += extra as usize;
+                *lls.get_unchecked_mut(i) = 15u32.checked_add(extra)?;
+                batch_lit = batch_lit.checked_add(extra as usize)?;
+                batch_out = batch_out.checked_add(extra as usize)?;
             }
         }
         if vmaxvq_u8(ml4) == 15 {
@@ -2069,8 +2069,8 @@ unsafe fn unpack_pvlz_col_batch16(
                 let i = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let extra = read_col_varbyte_ptr(extra_ml_p, extra_ml_end)?;
-                *mls.get_unchecked_mut(i) = 19 + extra;
-                batch_out += extra as usize;
+                *mls.get_unchecked_mut(i) = 19u32.checked_add(extra)?;
+                batch_out = batch_out.checked_add(extra as usize)?;
             }
         }
 
@@ -2080,7 +2080,7 @@ unsafe fn unpack_pvlz_col_batch16(
         let m2 = vcgeq_u8(hi, vdupq_n_u8(99));
         let nb = vaddq_u8(vshrq_n_u8::<7>(m1), vshrq_n_u8::<7>(m2));
         let total_extra = vaddlvq_u8(nb) as usize;
-        if (*of_extra_p).add(total_extra) > of_extra_end {
+        if total_extra > (of_extra_end as usize).saturating_sub(*of_extra_p as usize) {
             return None;
         }
 
@@ -2164,17 +2164,19 @@ unsafe fn unpack_pvlz_col_batch16(
             let ll4 = u32::from(t >> 4);
             let ml4 = u32::from(t & 0x0F);
             lls[i] = if ll4 == 15 {
-                15 + read_col_varbyte_ptr(extra_ll_p, extra_ll_end)?
+                15u32.checked_add(read_col_varbyte_ptr(extra_ll_p, extra_ll_end)?)?
             } else {
                 ll4
             };
             mls[i] = if ml4 == 15 {
-                19 + read_col_varbyte_ptr(extra_ml_p, extra_ml_end)?
+                19u32.checked_add(read_col_varbyte_ptr(extra_ml_p, extra_ml_end)?)?
             } else {
                 ml4 + 4
             };
-            batch_lit += lls[i] as usize;
-            batch_out += (lls[i] + mls[i]) as usize;
+            let ll_usize = lls[i] as usize;
+            let ml_usize = mls[i] as usize;
+            batch_lit = batch_lit.checked_add(ll_usize)?;
+            batch_out = batch_out.checked_add(ll_usize)?.checked_add(ml_usize)?;
             let h = *of_hi_p.add(i);
             let o_raw = if h < 3 {
                 0
@@ -2188,7 +2190,7 @@ unsafe fn unpack_pvlz_col_batch16(
                 *of_extra_p = (*of_extra_p).add(1);
                 (u32::from(h - 35) << 8) + lo + 1
             } else {
-                if (*of_extra_p).add(2) > of_extra_end {
+                if (of_extra_end as usize).saturating_sub(*of_extra_p as usize) < 2 {
                     return None;
                 }
                 let lo = u32::from(u16::from_le_bytes(*((*of_extra_p).cast::<[u8; 2]>())));
@@ -2298,7 +2300,9 @@ pub(crate) fn exec_pvlz_col_block<const CHECK_OFF: bool>(
                 (r0, r1, r2) = saved_reps;
                 break;
             };
-            if out_p.add(batch_out) > safe_out_p || lit_p.add(batch_lit) > safe_lit_p {
+            let rem_out = safe_out_p.offset_from(out_p) as usize;
+            let rem_lit = safe_lit_p.offset_from(lit_p) as usize;
+            if batch_out > rem_out || batch_lit > rem_lit {
                 oe_p = saved_oe;
                 ell_p = saved_ell;
                 eml_p = saved_eml;
@@ -2711,12 +2715,17 @@ unsafe fn exec_pvlz_v7_fast<const LITSUB: bool, const CHECK_OFF: bool>(
             let lit_len = ((td & 0xFF) as usize) + ((word as usize) & ll_mask);
             let match_len = (((td >> 8) & 0xFF) as usize) + (((word >> ll_nb) as usize) & ml_mask);
 
+            let rem_lit = (safe_lit_p as usize).saturating_sub(lit_p as usize);
+            let rem_out = (safe_out_p as usize).saturating_sub(out_p as usize);
+            let Some(seq_out) = lit_len.checked_add(match_len) else {
+                break;
+            };
+            if lit_len > rem_lit || seq_out > rem_out {
+                break;
+            }
             let next_lit_p = lit_p.add(lit_len);
             let match_out_p = out_p.add(lit_len);
             let next_out_p = match_out_p.add(match_len);
-            if next_lit_p > safe_lit_p || next_out_p > safe_out_p {
-                break;
-            }
 
             let lit_rep0 = r0;
             let oc = *of_p;

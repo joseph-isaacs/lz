@@ -10,6 +10,7 @@
 //! 2. `lz::column::Column::get_row_into` random row access (`ns/row`, `GB/s`, ratio) on line-split
 //!    datasets.
 
+use std::hint::black_box;
 use std::time::Instant;
 
 use lz::column::{Column, ColumnDecoder, Options as ColOptions};
@@ -58,9 +59,11 @@ fn bench_rlz(data: &[u8], mode: RlzMode, queries: &[usize], iters: usize) -> Pag
     let dur = bench_median(1, iters, || {
         total_bytes = 0;
         for &p in queries {
-            total_bytes += archive
+            let n = archive
                 .decompress_page_into(p, &mut scratch, &mut page_buf)
                 .expect("rlz page decode");
+            black_box(&page_buf[..n]);
+            total_bytes += n;
         }
     });
 
@@ -93,11 +96,13 @@ fn bench_lz4_4k(data: &[u8], queries: &[usize], iters: usize) -> PageBenchResult
         total_bytes = 0;
         for &p in queries {
             let expected_len = pages[p].len();
-            total_bytes += lz4_flex::block::decompress_into(
+            let n = lz4_flex::block::decompress_into(
                 &compressed_pages[p],
                 &mut page_buf[..expected_len],
             )
             .expect("lz4 4k dec");
+            black_box(&page_buf[..n]);
+            total_bytes += n;
         }
     });
 
@@ -109,12 +114,25 @@ fn bench_lz4_4k(data: &[u8], queries: &[usize], iters: usize) -> PageBenchResult
     }
 }
 
-fn bench_zstd_4k(data: &[u8], use_dict: bool, queries: &[usize], iters: usize) -> PageBenchResult {
+fn bench_zstd_4k(
+    data: &[u8],
+    use_dict: bool,
+    queries: &[usize],
+    iters: usize,
+) -> Option<PageBenchResult> {
     let pages: Vec<&[u8]> = data.chunks(PAGE_SIZE).collect();
 
-    let (dict_bytes, dict_ms) = if use_dict && pages.len() >= 8 {
+    let (dict_bytes, dict_ms) = if use_dict {
+        if pages.len() < 8 {
+            return None;
+        }
         let t0 = Instant::now();
-        let d = zstd::dict::from_samples(&pages, DEFAULT_RLZ_DICT_SIZE).unwrap_or_default();
+        let Ok(d) = zstd::dict::from_samples(&pages, DEFAULT_RLZ_DICT_SIZE) else {
+            return None;
+        };
+        if d.is_empty() {
+            return None;
+        }
         (d, t0.elapsed().as_secs_f64() * 1000.0)
     } else {
         (Vec::new(), 0.0)
@@ -153,18 +171,20 @@ fn bench_zstd_4k(data: &[u8], use_dict: bool, queries: &[usize], iters: usize) -
         total_bytes = 0;
         for &p in queries {
             let expected_len = pages[p].len();
-            total_bytes += dec
+            let n = dec
                 .decompress_to_buffer(&compressed_pages[p], &mut page_buf[..expected_len])
                 .expect("zstd 4k dec");
+            black_box(&page_buf[..n]);
+            total_bytes += n;
         }
     });
 
-    PageBenchResult {
+    Some(PageBenchResult {
         ratio: ratio(data.len(), wire_len),
         dict_ms,
         ns_per_page: dur.as_secs_f64() * 1e9 / (queries.len() as f64),
         gbs: throughput_gbs(total_bytes, dur),
-    }
+    })
 }
 
 fn bench_column_random_rows(data: &[u8], iters: usize) -> (f64, f64, f64) {
@@ -196,6 +216,7 @@ fn bench_column_random_rows(data: &[u8], iters: usize) -> (f64, f64, f64) {
         for &r in &queries {
             col.get_row_into(r, &mut dec, &mut row_buf)
                 .expect("column get_row_into");
+            black_box(row_buf.as_slice());
             total_bytes += row_buf.len();
         }
     });
@@ -235,22 +256,29 @@ fn main() {
         let queries = make_random_indices(2048, num_pages, 0xA11C_E409);
 
         let results = [
-            bench_rlz(&ds.data, RlzMode::RawPak, &queries, cfg.iters),
-            bench_rlz(&ds.data, RlzMode::PivcoPh, &queries, cfg.iters),
-            bench_lz4_4k(&ds.data, &queries, cfg.iters),
+            Some(bench_rlz(&ds.data, RlzMode::RawPak, &queries, cfg.iters)),
+            Some(bench_rlz(&ds.data, RlzMode::PivcoPh, &queries, cfg.iters)),
+            Some(bench_lz4_4k(&ds.data, &queries, cfg.iters)),
             bench_zstd_4k(&ds.data, false, &queries, cfg.iters),
             bench_zstd_4k(&ds.data, true, &queries, cfg.iters),
         ];
 
         for (i, res) in results.iter().enumerate() {
-            ratios[i].push(res.ratio);
-            dict_ms[i].push(res.dict_ms);
-            ns_page[i].push(res.ns_per_page);
-            gbs[i].push(res.gbs);
-            println!(
-                "| {} | {} | {:.3}x | {:.2} | {:.0} | {:.2} |",
-                ds.name, codec_names[i], res.ratio, res.dict_ms, res.ns_per_page, res.gbs
-            );
+            if let Some(res) = res {
+                ratios[i].push(res.ratio);
+                dict_ms[i].push(res.dict_ms);
+                ns_page[i].push(res.ns_per_page);
+                gbs[i].push(res.gbs);
+                println!(
+                    "| {} | {} | {:.3}x | {:.2} | {:.0} | {:.2} |",
+                    ds.name, codec_names[i], res.ratio, res.dict_ms, res.ns_per_page, res.gbs
+                );
+            } else {
+                println!(
+                    "| {} | {} | n/a | n/a | n/a | n/a |",
+                    ds.name, codec_names[i]
+                );
+            }
         }
     }
 
@@ -263,7 +291,11 @@ fn main() {
     println!("| Codec | Ratio | Dict Build (ms) | Random Decode (ns/page) | Bandwidth (GB/s) |");
     println!("| :--- | ---: | ---: | ---: | ---: |");
     for i in 0..codec_names.len() {
-        let avg_dict = dict_ms[i].iter().sum::<f64>() / (dict_ms[i].len().max(1) as f64);
+        if ratios[i].is_empty() {
+            println!("| {} | n/a | n/a | n/a | n/a |", codec_names[i]);
+            continue;
+        }
+        let avg_dict = dict_ms[i].iter().sum::<f64>() / (dict_ms[i].len() as f64);
         println!(
             "| {} | {:.3}x | {:.2} | {:.0} | {:.2} |",
             codec_names[i],

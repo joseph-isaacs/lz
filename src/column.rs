@@ -2503,16 +2503,18 @@ unsafe fn match_dict_bucket16_sse2(b: &DictBucket16, tag8: u8, byte5: u8) -> (u3
     use core::arch::x86_64::_mm_movemask_epi8;
     use core::arch::x86_64::_mm_set1_epi8;
 
-    let vtags = unsafe { _mm_load_si128(b.tags.as_ptr().cast()) };
-    let cm5 = _mm_cmpeq_epi8(vtags, _mm_set1_epi8(tag8 as i8));
-    let m5 = _mm_movemask_epi8(cm5) as u32;
-    if m5 == 0 {
-        return (0, 0);
+    unsafe {
+        let vtags = _mm_load_si128(b.tags.as_ptr().cast());
+        let cm5 = _mm_cmpeq_epi8(vtags, _mm_set1_epi8(tag8 as i8));
+        let m5 = _mm_movemask_epi8(cm5) as u32;
+        if m5 == 0 {
+            return (0, 0);
+        }
+        let vext = _mm_load_si128(b.ext5.as_ptr().cast());
+        let cm6 = _mm_and_si128(cm5, _mm_cmpeq_epi8(vext, _mm_set1_epi8(byte5 as i8)));
+        let m6 = _mm_movemask_epi8(cm6) as u32;
+        (m6, m5 ^ m6)
     }
-    let vext = unsafe { _mm_load_si128(b.ext5.as_ptr().cast()) };
-    let cm6 = _mm_and_si128(cm5, _mm_cmpeq_epi8(vext, _mm_set1_epi8(byte5 as i8)));
-    let m6 = _mm_movemask_epi8(cm6) as u32;
-    (m6, m5 ^ m6)
 }
 
 #[cfg(not(any(

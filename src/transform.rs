@@ -55,19 +55,19 @@
 //!     match kind {
 //!         StreamKind::Literals => {
 //!             scratch.resize(lit_len, 0);
-//!             pivco::decompress_bytes_into(&lit_wire, scratch)?;
-//!             Ok(StreamData::Decoded)
+//!             let written = pivco::decompress_bytes_into(&lit_wire, scratch)?;
+//!             Ok(StreamData::Decoded(written))
 //!         }
 //!         StreamKind::Tokens => {
 //!             scratch.resize(num_seqs, 0);
-//!             pivco::decompress_bytes_into(&tok_wire, scratch)?;
-//!             Ok(StreamData::Decoded)
+//!             let written = pivco::decompress_bytes_into(&tok_wire, scratch)?;
+//!             Ok(StreamData::Decoded(written))
 //!         }
 //!         StreamKind::OffsetsLo => Ok(StreamData::Borrowed(&off_lo_raw)),
 //!         StreamKind::OffsetsHi => {
 //!             scratch.resize(num_seqs, 0);
-//!             pivco::decompress_bytes_into(&off_hi_wire, scratch)?;
-//!             Ok(StreamData::Decoded)
+//!             let written = pivco::decompress_bytes_into(&off_hi_wire, scratch)?;
+//!             Ok(StreamData::Decoded(written))
 //!         }
 //!         StreamKind::ExtraLit => Ok(StreamData::Borrowed(&extra_lit_raw)),
 //!         StreamKind::ExtraMl => Ok(StreamData::Borrowed(&extra_ml_raw)),
@@ -474,8 +474,10 @@ pub struct LzStreamsRef<'a> {
 pub enum StreamData<'a> {
     /// Zero-copy slice borrowed directly from the compressed input buffer.
     Borrowed(&'a [u8]),
-    /// Caller decoded the stream directly into the provided `&mut Vec<u8>` scratch buffer.
-    Decoded,
+    /// Caller decoded `n` bytes directly into the provided `&mut Vec<u8>` scratch buffer.
+    ///
+    /// [`execute_with`] validates `n <= scratch.len()` and reads `&scratch[..n]`.
+    Decoded(usize),
 }
 
 // ============================================================================
@@ -847,7 +849,6 @@ pub fn execute(streams: LzStreamsRef<'_>, dst: &mut [u8]) -> Result<()> {
         return Ok(());
     }
 
-    let out_base = dst.as_mut_ptr();
     let lit_base = streams.literals.as_ptr();
     let tok_base = streams.tokens.as_ptr();
     let lo_base = streams.offsets_lo.as_ptr();
@@ -868,6 +869,9 @@ pub fn execute(streams: LzStreamsRef<'_>, dst: &mut [u8]) -> Result<()> {
 
     while i < num_seqs {
         if out_pos < fast_out_limit && lit_rel < fast_lit_limit {
+            // Reacquire `out_base` on each fast-path entry so mutable reborrows of `dst`
+            // in the scalar fallback never invalidate a cached raw pointer under Stacked Borrows.
+            let out_base = dst.as_mut_ptr();
             let mut cursor = unsafe {
                 SplitRapidCursor {
                     lo_p: lo_base.add(i),
@@ -882,6 +886,7 @@ pub fn execute(streams: LzStreamsRef<'_>, dst: &mut [u8]) -> Result<()> {
                 unsafe {
                     exec_pvlz_rapid_fast::<false, _>(
                         out_base,
+                        dst_len,
                         out_base.add(out_pos),
                         out_base.add(fast_out_limit),
                         lit_base.add(lit_rel),
@@ -896,6 +901,7 @@ pub fn execute(streams: LzStreamsRef<'_>, dst: &mut [u8]) -> Result<()> {
                 unsafe {
                     exec_pvlz_rapid_fast::<true, _>(
                         out_base,
+                        dst_len,
                         out_base.add(out_pos),
                         out_base.add(checked_lim),
                         lit_base.add(lit_rel),
@@ -942,12 +948,14 @@ pub fn execute(streams: LzStreamsRef<'_>, dst: &mut [u8]) -> Result<()> {
         } else {
             read_rapid_len_overflow(streams.extra_lit, &mut elit_pos)?
         };
+        let ml_extra = if ml4 < 15 {
+            ml4
+        } else {
+            read_rapid_len_overflow(streams.extra_ml, &mut eml_pos)?
+        };
         let ml = MIN_MATCH
-            + if ml4 < 15 {
-                ml4
-            } else {
-                read_rapid_len_overflow(streams.extra_ml, &mut eml_pos)?
-            };
+            .checked_add(ml_extra)
+            .ok_or_else(|| lz_err!("LZ transform match length overflow"))?;
         let m_pos = out_pos
             .checked_add(ll)
             .ok_or_else(|| lz_err!("LZ transform literal length overflow"))?;
@@ -996,6 +1004,26 @@ pub fn execute_with<'a, F>(
 where
     F: FnMut(StreamKind, &mut Vec<u8>) -> Result<StreamData<'a>>,
 {
+    fn resolve_stream<'a>(
+        data: StreamData<'a>,
+        buf: &'a [u8],
+        kind: StreamKind,
+    ) -> Result<&'a [u8]> {
+        match data {
+            StreamData::Borrowed(s) => Ok(s),
+            StreamData::Decoded(n) => {
+                lz_ensure!(
+                    n <= buf.len(),
+                    "LZ transform decoded length {n} for {kind:?} exceeds scratch length {}",
+                    buf.len()
+                );
+                Ok(&buf[..n])
+            }
+        }
+    }
+
+    scratch.num_seqs = 0;
+    scratch.decoded_len = 0;
     scratch.literals.clear();
     let lit_data = fetch(StreamKind::Literals, &mut scratch.literals)?;
     scratch.tokens.clear();
@@ -1010,30 +1038,12 @@ where
     let eml_data = fetch(StreamKind::ExtraMl, &mut scratch.extra_ml)?;
 
     let streams = LzStreamsRef {
-        literals: match lit_data {
-            StreamData::Borrowed(s) => s,
-            StreamData::Decoded => &scratch.literals,
-        },
-        tokens: match tok_data {
-            StreamData::Borrowed(s) => s,
-            StreamData::Decoded => &scratch.tokens,
-        },
-        offsets_lo: match lo_data {
-            StreamData::Borrowed(s) => s,
-            StreamData::Decoded => &scratch.offsets_lo,
-        },
-        offsets_hi: match hi_data {
-            StreamData::Borrowed(s) => s,
-            StreamData::Decoded => &scratch.offsets_hi,
-        },
-        extra_lit: match elit_data {
-            StreamData::Borrowed(s) => s,
-            StreamData::Decoded => &scratch.extra_lit,
-        },
-        extra_ml: match eml_data {
-            StreamData::Borrowed(s) => s,
-            StreamData::Decoded => &scratch.extra_ml,
-        },
+        literals: resolve_stream(lit_data, &scratch.literals, StreamKind::Literals)?,
+        tokens: resolve_stream(tok_data, &scratch.tokens, StreamKind::Tokens)?,
+        offsets_lo: resolve_stream(lo_data, &scratch.offsets_lo, StreamKind::OffsetsLo)?,
+        offsets_hi: resolve_stream(hi_data, &scratch.offsets_hi, StreamKind::OffsetsHi)?,
+        extra_lit: resolve_stream(elit_data, &scratch.extra_lit, StreamKind::ExtraLit)?,
+        extra_ml: resolve_stream(eml_data, &scratch.extra_ml, StreamKind::ExtraMl)?,
         num_seqs,
     };
     execute(streams, dst)
@@ -1131,20 +1141,20 @@ mod tests {
                         scratch.resize(lit_len, 0);
                         let d = pivco::decompress_bytes_into(&lit_wire, scratch)?;
                         assert_eq!(d, lit_len);
-                        Ok(StreamData::Decoded)
+                        Ok(StreamData::Decoded(d))
                     }
                     StreamKind::Tokens => {
                         scratch.resize(num_seqs, 0);
                         let d = pivco::decompress_bytes_into(&tok_wire, scratch)?;
                         assert_eq!(d, num_seqs);
-                        Ok(StreamData::Decoded)
+                        Ok(StreamData::Decoded(d))
                     }
                     StreamKind::OffsetsLo => Ok(StreamData::Borrowed(&off_lo_raw)),
                     StreamKind::OffsetsHi => {
                         scratch.resize(num_seqs, 0);
                         let d = pivco::decompress_bytes_into(&off_hi_wire, scratch)?;
                         assert_eq!(d, num_seqs);
-                        Ok(StreamData::Decoded)
+                        Ok(StreamData::Decoded(d))
                     }
                     StreamKind::ExtraLit => Ok(StreamData::Borrowed(&extra_lit_raw)),
                     StreamKind::ExtraMl => Ok(StreamData::Borrowed(&extra_ml_raw)),

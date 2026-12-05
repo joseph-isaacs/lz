@@ -12,8 +12,6 @@
     clippy::too_many_lines
 )]
 
-use crate::column::WILDCOPY_SLACK;
-
 #[inline(always)]
 pub(crate) unsafe fn read_u64_le_ptr(ptr: *const u8) -> u64 {
     unsafe { ptr.cast::<u64>().read_unaligned() }.to_le()
@@ -206,9 +204,11 @@ pub(crate) unsafe fn copy32_neon(dst: *mut u8, src: *const u8) {
 // Wildcopy & NEON Periodic Overlap Execution Kernels
 // ============================================================================
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[repr(align(16))]
 struct OverlapTable([[u8; 16]; 16]);
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 static OVERLAP_SHUF_TAB: OverlapTable = {
     let mut t = [[0u8; 16]; 16];
     let mut off = 1usize;
@@ -223,6 +223,7 @@ static OVERLAP_SHUF_TAB: OverlapTable = {
     OverlapTable(t)
 };
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 static OVERLAP_ROT_TAB: OverlapTable = {
     let mut t = [[0u8; 16]; 16];
     let mut off = 1usize;
@@ -238,6 +239,7 @@ static OVERLAP_ROT_TAB: OverlapTable = {
     OverlapTable(t)
 };
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 static OVERLAP_STRIDE_32: [usize; 16] = {
     let mut t = [0usize; 16];
     let mut off = 1usize;
@@ -545,10 +547,11 @@ pub(crate) fn copy_litsub_checked(
 #[inline(never)]
 pub(crate) unsafe fn copy_window_match_overlap_cold(
     out_ptr: *mut u8,
+    out_len: usize,
     out_pos: usize,
     off: usize,
     len: usize,
 ) {
-    let out = unsafe { core::slice::from_raw_parts_mut(out_ptr, out_pos + len + WILDCOPY_SLACK) };
+    let out = unsafe { core::slice::from_raw_parts_mut(out_ptr, out_len) };
     copy_window_match(out, out_pos, off, len);
 }

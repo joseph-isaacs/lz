@@ -12,6 +12,8 @@
 //!   and `offsets_lo` + `extra_lit` + `extra_ml` stored raw and borrowed zero-copy!
 //! - `zstd-3`: all 6 streams via `zstd` level 3
 
+use std::hint::black_box;
+
 use lz::transform::{LzStreamsBuf, MatchMode, StreamData, StreamKind, execute_with, split_into};
 use lz_bench::{bench_median, geomean, load_datasets, parse_bench_args, ratio, throughput_mbs};
 
@@ -112,14 +114,14 @@ fn decode_stage3_and_exec(
             Backend::Raw => Ok(StreamData::Borrowed(wire)),
             Backend::PivcoPh | Backend::PivcoPha => {
                 scratch.resize(raw_len, 0);
-                pivco_dec.decompress_into(wire, scratch)?;
-                Ok(StreamData::Decoded)
+                let written = pivco_dec.decompress_into(wire, scratch)?;
+                Ok(StreamData::Decoded(written))
             }
             Backend::HybridZeroCopy => match kind {
                 StreamKind::Literals | StreamKind::Tokens | StreamKind::OffsetsHi => {
                     scratch.resize(raw_len, 0);
-                    pivco_dec.decompress_into(wire, scratch)?;
-                    Ok(StreamData::Decoded)
+                    let written = pivco_dec.decompress_into(wire, scratch)?;
+                    Ok(StreamData::Decoded(written))
                 }
                 StreamKind::OffsetsLo | StreamKind::ExtraLit | StreamKind::ExtraMl => {
                     Ok(StreamData::Borrowed(wire))
@@ -127,13 +129,16 @@ fn decode_stage3_and_exec(
             },
             Backend::Zstd3 => {
                 scratch.resize(raw_len, 0);
-                if raw_len > 0 {
+                let written = if raw_len > 0 {
                     let n = zstd_dec
                         .decompress_to_buffer(wire, scratch)
                         .expect("zstd-3 dec");
                     assert_eq!(n, raw_len);
-                }
-                Ok(StreamData::Decoded)
+                    n
+                } else {
+                    0
+                };
+                Ok(StreamData::Decoded(written))
             }
         }
     })
@@ -146,7 +151,9 @@ fn main() {
 
     println!("# Suite 2: Pluggable Inner Stage-3 Matrix (`MatchMode::Balanced`)");
     println!();
-    println!("| Dataset | Stage-3 Backend | Ratio | Stage-3 Enc MB/s | Full Dec MB/s |");
+    println!(
+        "| Dataset | Stage-3 Backend | Payload Ratio | Stage-3 Enc (eff. input MB/s) | Full Dec (eff. input MB/s) |"
+    );
     println!("| :--- | :--- | ---: | ---: | ---: |");
 
     let mut ratios: Vec<Vec<f64>> = vec![Vec::new(); Backend::ALL.len()];
@@ -164,9 +171,15 @@ fn main() {
 
         for (b_idx, backend) in Backend::ALL.into_iter().enumerate() {
             let mut encoded = encode_stage3(&split_buf, backend);
-            let enc_dur = bench_median(1, cfg.iters, || {
-                encoded = encode_stage3(&split_buf, backend);
-            });
+            let enc_mbs = if matches!(backend, Backend::Raw) {
+                None
+            } else {
+                let enc_dur = bench_median(1, cfg.iters, || {
+                    encoded = encode_stage3(&split_buf, backend);
+                    black_box(encoded.total_bytes());
+                });
+                Some(throughput_mbs(ds.data.len(), enc_dur))
+            };
             let dec_dur = bench_median(1, cfg.iters, || {
                 decode_stage3_and_exec(
                     &encoded,
@@ -176,6 +189,7 @@ fn main() {
                     &mut dec_scratch,
                     &mut out,
                 );
+                black_box(out.as_slice());
             });
             assert_eq!(
                 out,
@@ -186,18 +200,20 @@ fn main() {
             );
 
             let r = ratio(ds.data.len(), encoded.total_bytes());
-            let e_mbs = throughput_mbs(ds.data.len(), enc_dur);
             let d_mbs = throughput_mbs(ds.data.len(), dec_dur);
             ratios[b_idx].push(r);
-            encs[b_idx].push(e_mbs);
+            if let Some(e_mbs) = enc_mbs {
+                encs[b_idx].push(e_mbs);
+            }
             decs[b_idx].push(d_mbs);
 
+            let enc_cell = enc_mbs.map_or_else(|| "n/a".to_string(), |v| format!("{v:.1}"));
             println!(
-                "| {} | {} | {:.3}x | {:.1} | {:.1} |",
+                "| {} | {} | {:.3}x | {} | {:.1} |",
                 ds.name,
                 backend.name(),
                 r,
-                e_mbs,
+                enc_cell,
                 d_mbs
             );
         }
@@ -206,14 +222,21 @@ fn main() {
     println!();
     println!("## Geometric Mean ({} datasets)", datasets.len());
     println!();
-    println!("| Stage-3 Backend | Ratio | Stage-3 Enc MB/s | Full Dec MB/s |");
+    println!(
+        "| Stage-3 Backend | Payload Ratio | Stage-3 Enc (eff. input MB/s) | Full Dec (eff. input MB/s) |"
+    );
     println!("| :--- | ---: | ---: | ---: |");
     for (b_idx, backend) in Backend::ALL.into_iter().enumerate() {
+        let enc_cell = if encs[b_idx].is_empty() {
+            "n/a".to_string()
+        } else {
+            format!("{:.1}", geomean(&encs[b_idx]))
+        };
         println!(
-            "| {} | {:.3}x | {:.1} | {:.1} |",
+            "| {} | {:.3}x | {} | {:.1} |",
             backend.name(),
             geomean(&ratios[b_idx]),
-            geomean(&encs[b_idx]),
+            enc_cell,
             geomean(&decs[b_idx])
         );
     }

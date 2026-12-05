@@ -264,7 +264,7 @@ impl RlzArchive {
         let mut enc = RlzEncoderState::new();
         let mut wire = Vec::new();
         match mode {
-            RlzMode::RawPak => enc.compress_pak(input, dict, &mut wire),
+            RlzMode::RawPak => enc.compress_pak(input, dict, &mut wire)?,
             RlzMode::PivcoPh => enc.compress_ph(input, dict, &mut wire)?,
         }
         Self::from_bytes(wire)
@@ -472,14 +472,18 @@ impl RlzArchive {
         Ok((self.raw_len - start).min(PAGE_SIZE))
     }
 
+    /// Returns `(page_padded, page_wire_len)` where `page_padded` starts at the page's payload
+    /// offset and extends to `self.wire.len()`, guaranteeing at least `page_wire_len + DICT_SLACK`
+    /// accessible bytes under Stacked Borrows for 16B/32B wildcopy reads.
     #[inline(always)]
-    fn page_slice(&self, page_idx: usize) -> &[u8] {
+    fn page_slice_padded(&self, page_idx: usize) -> (&[u8], usize) {
         let off_base = self.offsets_start + page_idx * 4;
         let p = unsafe { self.wire.as_ptr().add(off_base) };
         // SAFETY: `page_idx < self.num_pages` and `offsets_start + (num_pages + 1) * 4 <= wire.len()`.
         let start = unsafe { read_u32_le_ptr(p) } as usize;
         let end = unsafe { read_u32_le_ptr(p.add(4)) } as usize;
-        &self.wire[self.payload_start + start..self.payload_start + end]
+        let abs_start = self.payload_start + start;
+        (&self.wire[abs_start..], end - start)
     }
 
     /// Decompresses a single independent 4 KiB page by index.
@@ -531,7 +535,8 @@ impl RlzArchive {
     }
 
     fn decode_pak_page_into(&self, page_idx: usize, page_len: usize, dst: &mut [u8]) -> Result<()> {
-        let page_wire = self.page_slice(page_idx);
+        let (page_padded, page_wire_len) = self.page_slice_padded(page_idx);
+        let page_wire = &page_padded[..page_wire_len];
         lz_ensure!(page_wire.len() >= 2, "Truncated RLZ-PAK page header");
         let n_seqs = u16::from_le_bytes([page_wire[0], page_wire[1]]);
         if n_seqs == RAW_PAGE_MARKER {
@@ -552,7 +557,9 @@ impl RlzArchive {
         );
 
         let dict_len = self.dict_padded.len() - DICT_SLACK;
-        let wptr = page_wire.as_ptr();
+        // Derive `wptr` from `page_padded` (which includes the trailing `DICT_SLACK` bytes)
+        // so 16B/32B wildcopies near the end of the page stay within borrow provenance.
+        let wptr = page_padded.as_ptr();
         let seq_ptr = unsafe { wptr.add(4) };
         let mut lit_ptr = unsafe { wptr.add(lits_off) };
         let lit_end = unsafe { lit_ptr.add(n_lits) };
@@ -629,7 +636,8 @@ impl RlzArchive {
         scratch: &mut RlzScratch,
         dst: &mut [u8],
     ) -> Result<()> {
-        let page_wire = self.page_slice(page_idx);
+        let (page_padded, page_wire_len) = self.page_slice_padded(page_idx);
+        let page_wire = &page_padded[..page_wire_len];
         lz_ensure!(page_wire.len() >= 2, "Truncated RLZ-PH page header");
         let n_seqs = u16::from_le_bytes([page_wire[0], page_wire[1]]);
         if n_seqs == RAW_PAGE_MARKER {
@@ -669,7 +677,9 @@ impl RlzArchive {
             .as_ref()
             .ok_or_else(|| lz_err!("Missing RLZ-PH token tree"))?;
 
-        let wptr = page_wire.as_ptr();
+        // Derive `wptr` from `page_padded` (which includes the trailing `DICT_SLACK` bytes)
+        // so 32B wildcopies on raw-literal pages stay within borrow provenance.
+        let wptr = page_padded.as_ptr();
         let mut lit_ptr = if lit_raw {
             lz_ensure_eq!(lit_wire_len, n_lits, "RLZ-PH raw literal length mismatch");
             unsafe { wptr.add(lit_off) }
@@ -781,10 +791,17 @@ fn validate_page_offsets(offsets_bytes: &[u8], num_pages: usize, payload_len: us
             offsets_bytes[p * 4 + 2],
             offsets_bytes[p * 4 + 3],
         ]) as usize;
-        lz_ensure!(
-            off >= prev && off <= payload_len,
-            "Invalid RLZ page offset {off} at page {p}"
-        );
+        if p == 0 {
+            lz_ensure!(
+                off <= payload_len,
+                "Invalid RLZ page offset {off} at page {p}"
+            );
+        } else {
+            lz_ensure!(
+                off > prev && off <= payload_len,
+                "Invalid RLZ page offset {off} at page {p}"
+            );
+        }
         prev = off;
     }
     Ok(())
@@ -934,19 +951,23 @@ impl RlzEncoderState {
         }
     }
 
-    fn compress_pak(&mut self, input: &[u8], dict: &RlzDict, out: &mut Vec<u8>) {
+    fn compress_pak(&mut self, input: &[u8], dict: &RlzDict, out: &mut Vec<u8>) -> Result<()> {
         out.clear();
         let raw_len = input.len();
         let num_pages = raw_len.div_ceil(PAGE_SIZE);
+        let num_pages_u32 =
+            u32::try_from(num_pages).map_err(|_| lz_err!("RLZ num_pages exceeds u32::MAX"))?;
         let dict_len = dict.dict_len;
+        let dict_len_u32 =
+            u32::try_from(dict_len).map_err(|_| lz_err!("RLZ dict_len exceeds u32::MAX"))?;
 
         let header_size = 20 + dict_len + (num_pages + 1) * 4;
         out.reserve(header_size + raw_len + 64);
 
         out.extend_from_slice(&MAGIC_PAK);
         out.extend_from_slice(&(raw_len as u64).to_le_bytes());
-        out.extend_from_slice(&(num_pages as u32).to_le_bytes());
-        out.extend_from_slice(&(dict_len as u32).to_le_bytes());
+        out.extend_from_slice(&num_pages_u32.to_le_bytes());
+        out.extend_from_slice(&dict_len_u32.to_le_bytes());
         out.extend_from_slice(&dict.dict_padded[..dict_len]);
 
         let offsets_pos = out.len();
@@ -958,7 +979,8 @@ impl RlzEncoderState {
             let page_end = (page_start + PAGE_SIZE).min(raw_len);
             let page = &input[page_start..page_end];
 
-            let rel_off = (out.len() - payload_start) as u32;
+            let rel_off = u32::try_from(out.len() - payload_start)
+                .map_err(|_| lz_err!("RLZ-PAK payload exceeds 4 GiB"))?;
             out[offsets_pos + p * 4..offsets_pos + (p + 1) * 4]
                 .copy_from_slice(&rel_off.to_le_bytes());
 
@@ -993,17 +1015,23 @@ impl RlzEncoderState {
             }
         }
 
-        let end_off = (out.len() - payload_start) as u32;
+        let end_off = u32::try_from(out.len() - payload_start)
+            .map_err(|_| lz_err!("RLZ-PAK payload exceeds 4 GiB"))?;
         out[offsets_pos + num_pages * 4..offsets_pos + (num_pages + 1) * 4]
             .copy_from_slice(&end_off.to_le_bytes());
         out.resize(out.len() + DICT_SLACK, 0);
+        Ok(())
     }
 
     fn compress_ph(&mut self, input: &[u8], dict: &RlzDict, out: &mut Vec<u8>) -> Result<()> {
         out.clear();
         let raw_len = input.len();
         let num_pages = raw_len.div_ceil(PAGE_SIZE);
+        let num_pages_u32 =
+            u32::try_from(num_pages).map_err(|_| lz_err!("RLZ num_pages exceeds u32::MAX"))?;
         let dict_len = dict.dict_len;
+        let dict_len_u32 =
+            u32::try_from(dict_len).map_err(|_| lz_err!("RLZ dict_len exceeds u32::MAX"))?;
 
         self.all_lits.clear();
         self.all_toks.clear();
@@ -1020,10 +1048,14 @@ impl RlzEncoderState {
             self.encode_page_matches(page, dict);
 
             let n_seqs = self.page_seqs.len();
-            let lit_start = self.all_lits.len() as u32;
-            let tok_start = self.all_toks.len() as u32;
-            let extra_start = self.all_extras.len() as u32;
-            let dpos_start = self.all_dpos.len() as u32;
+            let lit_start = u32::try_from(self.all_lits.len())
+                .map_err(|_| lz_err!("RLZ-PH literal stream exceeds 4 GiB"))?;
+            let tok_start = u32::try_from(self.all_toks.len())
+                .map_err(|_| lz_err!("RLZ-PH token stream exceeds 4 GiB"))?;
+            let extra_start = u32::try_from(self.all_extras.len())
+                .map_err(|_| lz_err!("RLZ-PH extra-length stream exceeds 4 GiB"))?;
+            let dpos_start = u32::try_from(self.all_dpos.len())
+                .map_err(|_| lz_err!("RLZ-PH dict-pos stream exceeds 4 GiB"))?;
 
             if n_seqs == 0 || n_seqs >= usize::from(RAW_PAGE_MARKER) {
                 self.page_meta.push(PhPageMeta {
@@ -1102,15 +1134,16 @@ impl RlzEncoderState {
 
         out.extend_from_slice(&MAGIC_PH);
         out.extend_from_slice(&(raw_len as u64).to_le_bytes());
-        out.extend_from_slice(&(num_pages as u32).to_le_bytes());
-        out.extend_from_slice(&(dict_len as u32).to_le_bytes());
+        out.extend_from_slice(&num_pages_u32.to_le_bytes());
+        out.extend_from_slice(&dict_len_u32.to_le_bytes());
 
         let dict_len_pos = out.len();
         out.extend_from_slice(&0u32.to_le_bytes());
         let dict_wire_start = out.len();
         self.byte_enc
             .compress_into(&dict.dict_padded[..dict_len], ByteOptions::ph(), out)?;
-        let dict_wire_len = (out.len() - dict_wire_start) as u32;
+        let dict_wire_len = u32::try_from(out.len() - dict_wire_start)
+            .map_err(|_| lz_err!("RLZ-PH compressed dictionary exceeds u32::MAX"))?;
         out[dict_len_pos..dict_len_pos + 4].copy_from_slice(&dict_wire_len.to_le_bytes());
 
         out.extend_from_slice(&(lit_tree_bytes.len() as u16).to_le_bytes());
@@ -1127,7 +1160,8 @@ impl RlzEncoderState {
             let page_end = (page_start + PAGE_SIZE).min(raw_len);
             let page = &input[page_start..page_end];
 
-            let rel_off = (out.len() - payload_start) as u32;
+            let rel_off = u32::try_from(out.len() - payload_start)
+                .map_err(|_| lz_err!("RLZ-PH payload exceeds 4 GiB"))?;
             out[offsets_pos + p * 4..offsets_pos + (p + 1) * 4]
                 .copy_from_slice(&rel_off.to_le_bytes());
 
@@ -1194,7 +1228,8 @@ impl RlzEncoderState {
             }
         }
 
-        let end_off = (out.len() - payload_start) as u32;
+        let end_off = u32::try_from(out.len() - payload_start)
+            .map_err(|_| lz_err!("RLZ-PH payload exceeds 4 GiB"))?;
         out[offsets_pos + num_pages * 4..offsets_pos + (num_pages + 1) * 4]
             .copy_from_slice(&end_off.to_le_bytes());
         out.resize(out.len() + DICT_SLACK, 0);

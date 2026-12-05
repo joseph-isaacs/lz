@@ -300,19 +300,41 @@ fn gen_random_noise(target_len: usize) -> Vec<u8> {
     out
 }
 
-/// Runs `warmup` untimed iterations followed by `iters` timed iterations and returns the median
-/// [`Duration`].
+/// Runs `warmup` untimed iterations followed by `iters` timed samples and returns the median
+/// per-operation [`Duration`].
+///
+/// Short operations are automatically batched so each timed sample spans at least `2 ms`,
+/// preventing timer quantization on sub-microsecond operations.
 #[must_use]
 pub fn bench_median<F: FnMut()>(warmup: usize, iters: usize, mut f: F) -> Duration {
+    const MIN_SAMPLE: Duration = Duration::from_millis(2);
+    const MAX_BATCH: usize = 1 << 20;
+
     for _ in 0..warmup {
         f();
     }
+
+    let mut batch = 1usize;
+    loop {
+        let start = Instant::now();
+        for _ in 0..batch {
+            f();
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= MIN_SAMPLE || batch >= MAX_BATCH {
+            break;
+        }
+        batch *= 2;
+    }
+
     let count = iters.max(1);
     let mut samples = Vec::with_capacity(count);
     for _ in 0..count {
         let start = Instant::now();
-        f();
-        samples.push(start.elapsed());
+        for _ in 0..batch {
+            f();
+        }
+        samples.push(start.elapsed().div_f64(batch as f64));
     }
     samples.sort_unstable();
     samples[samples.len() / 2]

@@ -477,19 +477,34 @@ unsafe fn exec_pvlz_pak_fast<const CHECK_OFF: bool, const MIN_M: usize, const MI
                     if el_end.offset_from(el_p) < 4 {
                         return (out_p, lit_p, seq_p, saved_el, true);
                     }
-                    ll = 255 + (read_u32_le_ptr(el_p) as usize);
+                    let extra = read_u32_le_ptr(el_p);
+                    let Some(new_ll) = usize::try_from(extra).ok().and_then(|x| x.checked_add(255))
+                    else {
+                        return (out_p, lit_p, seq_p, saved_el, true);
+                    };
+                    ll = new_ll;
                     el_p = el_p.add(4);
                 }
                 if ml8 == 255 {
                     if el_end.offset_from(el_p) < 4 {
                         return (out_p, lit_p, seq_p, saved_el, true);
                     }
-                    ml = MIN_M + 255 + (read_u32_le_ptr(el_p) as usize);
+                    let extra = read_u32_le_ptr(el_p);
+                    let Some(new_ml) = usize::try_from(extra)
+                        .ok()
+                        .and_then(|x| x.checked_add(MIN_M + 255))
+                    else {
+                        return (out_p, lit_p, seq_p, saved_el, true);
+                    };
+                    ml = new_ml;
                     el_p = el_p.add(4);
                 }
-                if (ll as isize) > lit_end_pad.offset_from(lit_p)
-                    || ((ll + ml) as isize) > out_end_pad.offset_from(out_p)
-                {
+                let rem_lit = lit_end_pad.offset_from(lit_p) as usize;
+                let rem_out = out_end_pad.offset_from(out_p) as usize;
+                let Some(seq_out) = ll.checked_add(ml) else {
+                    return (out_p, lit_p, seq_p, saved_el, true);
+                };
+                if ll > rem_lit || seq_out > rem_out {
                     return (out_p, lit_p, seq_p, saved_el, true);
                 }
             }

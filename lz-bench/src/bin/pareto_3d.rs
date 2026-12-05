@@ -7,6 +7,8 @@
 //! `LZ4` (`lz4_flex`), reporting geometric means across all datasets and marking 3D Pareto-optimal
 //! points across `(Ratio, Enc MB/s, Dec MB/s)`.
 
+use std::hint::black_box;
+
 use lz::{Level, LzPivcoDecoder, LzPivcoEncoder, compress_with, decompress_into};
 use lz_bench::{bench_median, geomean, load_datasets, parse_bench_args, ratio, throughput_mbs};
 
@@ -98,10 +100,12 @@ fn bench_codec(
             let mut wire = Vec::new();
             let enc_dur = bench_median(1, iters, || {
                 compress_with(data, level, pvlz_enc, &mut wire).expect("pvlz compress");
+                black_box(wire.as_slice());
             });
             let dec_dur = bench_median(1, iters, || {
                 let n = decompress_into(&wire, pvlz_dec, &mut out).expect("pvlz decompress");
                 assert_eq!(n, data.len());
+                black_box(&out[..n]);
             });
             assert_eq!(out, data, "PVLZ roundtrip mismatch ({level:?})");
             (
@@ -115,11 +119,13 @@ fn bench_codec(
             let mut comp_len = 0usize;
             let enc_dur = bench_median(1, iters, || {
                 comp_len = lz4_flex::block::compress_into(data, &mut comp).expect("lz4 enc");
+                black_box(&comp[..comp_len]);
             });
             let wire = &comp[..comp_len];
             let dec_dur = bench_median(1, iters, || {
                 let n = lz4_flex::block::decompress_into(wire, &mut out).expect("lz4 dec");
                 assert_eq!(n, data.len());
+                black_box(&out[..n]);
             });
             assert_eq!(out, data, "LZ4 roundtrip mismatch");
             (
@@ -130,19 +136,23 @@ fn bench_codec(
         }
         Codec::Zstd(level) => {
             let mut zenc = zstd::bulk::Compressor::new(level).expect("zstd compressor");
-            let mut wire = Vec::new();
+            let mut comp = vec![0u8; zstd::zstd_safe::compress_bound(data.len())];
+            let mut comp_len = 0usize;
             let enc_dur = bench_median(1, iters, || {
-                wire = zenc.compress(data).expect("zstd enc");
+                comp_len = zenc.compress_to_buffer(data, &mut comp).expect("zstd enc");
+                black_box(&comp[..comp_len]);
             });
+            let wire = &comp[..comp_len];
             let dec_dur = bench_median(1, iters, || {
                 let n = zstd_dec
-                    .decompress_to_buffer(&wire, &mut out)
+                    .decompress_to_buffer(wire, &mut out)
                     .expect("zstd dec");
                 assert_eq!(n, data.len());
+                black_box(&out[..n]);
             });
             assert_eq!(out, data, "Zstd roundtrip mismatch (level {level})");
             (
-                ratio(data.len(), wire.len()),
+                ratio(data.len(), comp_len),
                 throughput_mbs(data.len(), enc_dur),
                 throughput_mbs(data.len(), dec_dur),
             )

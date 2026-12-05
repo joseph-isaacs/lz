@@ -68,13 +68,16 @@ pub(crate) fn read_rapid_len_overflow(extra_len: &[u8], el_pos: &mut usize) -> R
             "Truncated u32 PVLZ Rapid extra_len"
         );
         *el_pos = p + 5;
-        Ok(15
-            + (u32::from_le_bytes([
-                extra_len[p + 1],
-                extra_len[p + 2],
-                extra_len[p + 3],
-                extra_len[p + 4],
-            ]) as usize))
+        let v = u32::from_le_bytes([
+            extra_len[p + 1],
+            extra_len[p + 2],
+            extra_len[p + 3],
+            extra_len[p + 4],
+        ]);
+        usize::try_from(v)
+            .ok()
+            .and_then(|x| x.checked_add(15))
+            .ok_or_else(|| lz_err!("PVLZ Rapid extra_len overflow"))
     }
 }
 
@@ -598,11 +601,11 @@ pub(crate) fn find_pvlz_sprint_seqs<const ENTROPY: bool, S: RapidSeqSink>(
     }
 
     dp_cost.clear();
-    dp_cost.resize(block_len + 1, u32::MAX / 2);
+    dp_cost.resize(block_len + 1, u32::MAX);
     // Packed `(mlen_u16 << 16) | (off_m1_u16)`; `mlen == 0` denotes a 1-byte literal transition.
-    if dp_pick.len() < block_len + 1 {
-        dp_pick.resize(block_len + 1, 0);
-    }
+    // Always reset `dp_pick` so reusing scratch across blocks can never follow a stale pick.
+    dp_pick.clear();
+    dp_pick.resize(block_len + 1, 0);
     dp_cost[0] = 0;
 
     let max_probe_rel = block_len.saturating_sub(4);
@@ -639,7 +642,7 @@ pub(crate) fn find_pvlz_sprint_seqs<const ENTROPY: bool, S: RapidSeqSink>(
                     } else {
                         8u32
                     };
-                    let nc = cur_cost + mc;
+                    let nc = cur_cost.saturating_add(mc);
                     if nc < dp_cost[i + m] {
                         dp_cost[i + m] = nc;
                         dp_pick[i + m] = ((m as u32) << 16) | off_m1;
@@ -652,7 +655,15 @@ pub(crate) fn find_pvlz_sprint_seqs<const ENTROPY: bool, S: RapidSeqSink>(
         if m_lo <= 18 {
             let s1_hi = m_hi.min(18);
             let mc1 = if ENTROPY { 88u32 } else { 3u32 };
-            relax_sprint_const_span(dp_cost, dp_pick, i, m_lo, s1_hi, cur_cost + mc1, off_m1);
+            relax_sprint_const_span(
+                dp_cost,
+                dp_pick,
+                i,
+                m_lo,
+                s1_hi,
+                cur_cost.saturating_add(mc1),
+                off_m1,
+            );
         }
         // Segment 2: `m in 19..=273` (+1 extra_len byte).
         if m_hi >= 19 {
@@ -660,14 +671,30 @@ pub(crate) fn find_pvlz_sprint_seqs<const ENTROPY: bool, S: RapidSeqSink>(
             let s2_hi = m_hi.min(273);
             if s2_lo <= s2_hi {
                 let mc2 = if ENTROPY { 120u32 } else { 4u32 };
-                relax_sprint_const_span(dp_cost, dp_pick, i, s2_lo, s2_hi, cur_cost + mc2, off_m1);
+                relax_sprint_const_span(
+                    dp_cost,
+                    dp_pick,
+                    i,
+                    s2_lo,
+                    s2_hi,
+                    cur_cost.saturating_add(mc2),
+                    off_m1,
+                );
             }
         }
         // Segment 3: `m >= 274` (flat 5B overflow: `255` + `u32`).
         if m_hi >= 274 {
             let s3_lo = m_lo.max(274);
             let mc3 = if ENTROPY { 248u32 } else { 8u32 };
-            relax_sprint_const_span(dp_cost, dp_pick, i, s3_lo, m_hi, cur_cost + mc3, off_m1);
+            relax_sprint_const_span(
+                dp_cost,
+                dp_pick,
+                i,
+                s3_lo,
+                m_hi,
+                cur_cost.saturating_add(mc3),
+                off_m1,
+            );
         }
     };
 
@@ -694,7 +721,7 @@ pub(crate) fn find_pvlz_sprint_seqs<const ENTROPY: bool, S: RapidSeqSink>(
         } else {
             1u32
         };
-        let lit_cost = cur_cost + lit_step;
+        let lit_cost = cur_cost.saturating_add(lit_step);
         if lit_cost < dp_cost[i + 1] {
             dp_cost[i + 1] = lit_cost;
             dp_pick[i + 1] = 0;
@@ -1266,6 +1293,7 @@ impl RapidExecCursor for PackedRapidCursor {
 #[expect(clippy::too_many_arguments)]
 pub(crate) unsafe fn exec_pvlz_rapid_fast<const CHECK_OFF: bool, C: RapidExecCursor>(
     out_base: *mut u8,
+    out_len: usize,
     mut out_p: *mut u8,
     fast_out_end: *mut u8,
     mut lit_p: *const u8,
@@ -1399,7 +1427,7 @@ pub(crate) unsafe fn exec_pvlz_rapid_fast<const CHECK_OFF: bool, C: RapidExecCur
                         .write_unaligned(sp.cast::<u128>().read_unaligned());
                 } else {
                     let cur_out_pos = mp.offset_from(out_base) as usize;
-                    copy_window_match_overlap_cold(out_base, cur_out_pos, off, ml);
+                    copy_window_match_overlap_cold(out_base, out_len, cur_out_pos, off, ml);
                 }
                 lit_p = lit_p.add(ll4);
                 out_p = mp.add(ml);
@@ -1427,7 +1455,7 @@ pub(crate) unsafe fn exec_pvlz_rapid_fast<const CHECK_OFF: bool, C: RapidExecCur
                 wildcopy_step16(mp, mp.sub(off), ml);
             } else {
                 let cur_out_pos = mp.offset_from(out_base) as usize;
-                copy_window_match_overlap_cold(out_base, cur_out_pos, off, ml);
+                copy_window_match_overlap_cold(out_base, out_len, cur_out_pos, off, ml);
             }
             out_p = mp.add(ml);
             tok_p = tok_p.add(1);
@@ -1548,7 +1576,7 @@ pub(crate) fn decode_pvlz_rapid_block(
     let extra_len = &bwire[el_start..offs_start];
     let offs_bytes = &bwire[offs_start..end_wire];
     let out_block_end = out_start + block_raw_len;
-    let out_base = out.as_mut_ptr();
+    let out_len = out.len();
     let lit_base = lits_padded.as_ptr();
     let tok_base = toks.as_ptr();
     let offs_base = offs_bytes.as_ptr();
@@ -1567,6 +1595,9 @@ pub(crate) fn decode_pvlz_rapid_block(
 
     while i < num_seqs {
         if out_pos < fast_out_limit && lit_rel < fast_lit_limit {
+            // Reacquire `out_base` on each fast-path entry so mutable reborrows of `out`
+            // in the scalar fallback never invalidate a cached raw pointer under Stacked Borrows.
+            let out_base = out.as_mut_ptr();
             let mut cursor = unsafe {
                 PackedRapidCursor {
                     offs_p: offs_base.add(i * 2),
@@ -1578,6 +1609,7 @@ pub(crate) fn decode_pvlz_rapid_block(
                 unsafe {
                     exec_pvlz_rapid_fast::<false, _>(
                         out_base,
+                        out_len,
                         out_base.add(out_pos),
                         out_base.add(fast_out_limit),
                         lit_base.add(lit_rel),
@@ -1592,6 +1624,7 @@ pub(crate) fn decode_pvlz_rapid_block(
                 unsafe {
                     exec_pvlz_rapid_fast::<true, _>(
                         out_base,
+                        out_len,
                         out_base.add(out_pos),
                         out_base.add(checked_lim),
                         lit_base.add(lit_rel),
@@ -1633,12 +1666,14 @@ pub(crate) fn decode_pvlz_rapid_block(
         } else {
             read_rapid_len_overflow(extra_len, &mut el_pos)?
         };
+        let ml_extra = if ml4 < 15 {
+            ml4
+        } else {
+            read_rapid_len_overflow(extra_len, &mut el_pos)?
+        };
         let ml = MIN_MATCH
-            + if ml4 < 15 {
-                ml4
-            } else {
-                read_rapid_len_overflow(extra_len, &mut el_pos)?
-            };
+            .checked_add(ml_extra)
+            .ok_or_else(|| lz_err!("PVLZ Rapid ml overflow"))?;
         let m_pos = out_pos
             .checked_add(ll)
             .ok_or_else(|| lz_err!("PVLZ Rapid ll overflow"))?;
