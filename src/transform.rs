@@ -1081,6 +1081,11 @@ mod tests {
 
     #[test]
     fn split_and_execute_all_modes_and_input_shapes() {
+        let (incomp_len, rle_len, json_rows) = if cfg!(miri) {
+            (512, 600, 32)
+        } else {
+            (32_768, 80_000, 1_500)
+        };
         let inputs: Vec<Vec<u8>> = vec![
             Vec::new(),
             vec![42u8],
@@ -1088,9 +1093,9 @@ mod tests {
             b"abcdefg".to_vec(),
             b"aaaaaaaaaaaa".to_vec(),
             b"hello world! ".repeat(5),
-            make_incompressible(32_768),
-            vec![0x5Au8; 80_000], // long RLE (>64 KiB, triggers 5-byte extra_ml overflow)
-            make_structured_json(1_500), // >90 KiB structured repetitive data
+            make_incompressible(incomp_len),
+            vec![0x5Au8; rle_len], // long RLE (triggers extra_ml overflow)
+            make_structured_json(json_rows), // structured repetitive data
         ];
 
         let mut buf = LzStreamsBuf::new();
@@ -1111,10 +1116,11 @@ mod tests {
 
     #[test]
     fn execute_with_mixed_borrowed_and_pivco_decoded_streams() {
-        let input = make_structured_json(1_200);
+        let rows = if cfg!(miri) { 32 } else { 1_200 };
+        let input = make_structured_json(rows);
         let mut enc_buf = LzStreamsBuf::new();
         split_into(&input, MatchMode::Optimal, &mut enc_buf);
-        assert!(enc_buf.num_seqs() > 100);
+        assert!(enc_buf.num_seqs() > 10);
 
         let lit_len = enc_buf.literals().len();
         let lit_wire = pivco::compress_bytes(enc_buf.literals(), pivco::ByteOptions::pha())

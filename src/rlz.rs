@@ -1261,7 +1261,12 @@ mod tests {
 
     #[test]
     fn rlz_roundtrip_and_random_page_access() {
-        let data = synthetic_corpus(200_000);
+        let data_len = if cfg!(miri) {
+            PAGE_SIZE * 2 + 17
+        } else {
+            200_000
+        };
+        let data = synthetic_corpus(data_len);
         for mode in [RlzMode::RawPak, RlzMode::PivcoPh] {
             let archive = RlzArchive::compress(&data, mode).unwrap();
             assert_eq!(archive.mode(), mode);
@@ -1330,12 +1335,17 @@ mod tests {
 
     #[test]
     fn rlz_shared_external_dict_and_error_handling() {
-        let sample = synthetic_corpus(96_000);
-        let dict = RlzDict::build_with_size(&sample, 32_768);
-        assert_eq!(dict.len(), 32_768);
+        let (sample_len, dict_size, payload_len) = if cfg!(miri) {
+            (8_192, 4_096, PAGE_SIZE + 512)
+        } else {
+            (96_000, 32_768, 48_000)
+        };
+        let sample = synthetic_corpus(sample_len);
+        let dict = RlzDict::build_with_size(&sample, dict_size);
+        assert_eq!(dict.len(), dict_size);
         let dict_rebuilt = RlzDict::from_bytes(dict.as_bytes()).unwrap();
 
-        let payload = synthetic_corpus(48_000);
+        let payload = synthetic_corpus(payload_len);
         let archive =
             RlzArchive::compress_with_dict(&payload, &dict_rebuilt, RlzMode::PivcoPh).unwrap();
         assert_eq!(archive.decompress_all().unwrap(), payload);
