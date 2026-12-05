@@ -2883,10 +2883,12 @@ fn exec_pvlz_v7_block_inner<const LITSUB: bool>(
     let of_ptr = of_codes.as_ptr();
     let lit_base_ptr = full_lits_padded.as_ptr();
     let bits_ptr = bwire_from_rb.as_ptr();
-    let out_base_ptr = out.as_mut_ptr();
 
     while i < sc && lit_rel <= safe_lit_end && out_pos <= safe_out_end && bit_pos <= max_bits {
         if out_pos > out_start {
+            // Re-derive `out_base_ptr` after any scalar `&mut [u8]` helper calls to preserve
+            // Stacked Borrows provenance.
+            let out_base_ptr = out.as_mut_ptr();
             let (new_lit_p, new_tok_p, _new_of_p, new_bp, new_out_p, ok) = unsafe {
                 if need_off_check {
                     exec_pvlz_v7_fast::<LITSUB, true>(

@@ -104,7 +104,7 @@ fn verify_all_access_paths(rows: &[&[u8]], opts: LzPivcoOptions) {
         let mut no_hits = Vec::new();
         col.filter_starts_with(b"\xFF\xFE__nomatch__", &mut dec, &mut no_hits)
             .expect("filter miss");
-        assert!(no_hits.is_empty());
+        assert_eq!(no_hits, [] as [usize; 0]);
     }
 }
 
