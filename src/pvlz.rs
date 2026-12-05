@@ -1749,10 +1749,10 @@ pub(crate) fn decode_pvlz_block(
         );
         let fid = bwire[5];
         let mut filt_rep = [1usize, 4, 8, 16];
-        for slot in dec.pvlz_iso_trees.iter_mut() {
+        for slot in &mut *dec.pvlz_iso_trees {
             *slot = None;
         }
-        for slot in dec.pvlz_iso_nib_trees.iter_mut() {
+        for slot in &mut *dec.pvlz_iso_nib_trees {
             *slot = None;
         }
 

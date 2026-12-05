@@ -2279,7 +2279,7 @@ pub fn train_dictionary(rows: &[&[u8]], max_dict_bytes: usize) -> Vec<u8> {
     }
 
     // Keep at most `MAX_CANDS` top-density unique spans so greedy cover finishes in `< 0.3 ms`!
-    scored_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    scored_cands.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
     if scored_cands.len() > MAX_CANDS {
         scored_cands.truncate(MAX_CANDS);
     }
@@ -3042,9 +3042,7 @@ const fn next_rep_arr(mut r: [u32; 3], v_off: u32, rep_idx: u8) -> [u32; 3] {
     match rep_idx {
         0 => r,
         1 => {
-            let t = r[0];
-            r[0] = r[1];
-            r[1] = t;
+            r.swap(0, 1);
             r
         }
         2 => {

@@ -471,7 +471,7 @@ unsafe fn exec_pvlz_pak_fast<const CHECK_OFF: bool, const MIN_M: usize, const MI
             let ml8 = ((seq >> 8) & 0xFF) as usize;
             let mut ml = MIN_M + ml8;
             let off = ((seq >> 16) as usize) + MIN_O;
-            if (ll == 255) | (ml8 == 255) {
+            if (ll == 255) || (ml8 == 255) {
                 let saved_el = el_p;
                 if ll == 255 {
                     if el_end.offset_from(el_p) < 4 {

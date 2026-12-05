@@ -1403,7 +1403,7 @@ pub(crate) unsafe fn exec_pvlz_rapid_fast<const CHECK_OFF: bool, C: RapidExecCur
             let ll4 = usize::from(tok >> 4);
             let ml4 = usize::from(tok & 0x0F);
 
-            if (ll4 < 15) & (ml4 < 15) {
+            if (ll4 < 15) && (ml4 < 15) {
                 out_p
                     .cast::<u128>()
                     .write_unaligned(lit_p.cast::<u128>().read_unaligned());
