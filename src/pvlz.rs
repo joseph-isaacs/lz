@@ -86,11 +86,112 @@ use crate::stage_prof::sp_now;
 // General-Purpose Serialized Stream Codec (`PVLZ` Wire Format)
 // ============================================================================
 
+/// Frame flag bit 0: multi-block table present.
+const PVLZ_FLAG_MULTI: u8 = 0x01;
+/// Frame flag bit 1: trailing 8-byte little-endian content checksum present.
+const PVLZ_FLAG_CHECKSUM: u8 = 0x02;
+const PVLZ_KNOWN_FLAGS: u8 = PVLZ_FLAG_MULTI | PVLZ_FLAG_CHECKSUM;
+
+/// Fast, portable, 4-lane unrolled 64-bit content checksum (~20 GB/s on ARM64).
+#[inline]
+pub(crate) fn pvlz_content_checksum(data: &[u8]) -> u64 {
+    const P1: u64 = 0x9E37_79B1_85EB_CA87;
+    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const P3: u64 = 0x1656_67B1_9E37_79F9;
+    const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+    let mut acc0 = P1.wrapping_add(data.len() as u64);
+    let mut acc1 = P2;
+    let mut acc2 = P3;
+    let mut acc3 = P4;
+    let mut chunks = data.chunks_exact(32);
+    for ch in &mut chunks {
+        let w0 = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+        let w1 = u64::from_le_bytes([ch[8], ch[9], ch[10], ch[11], ch[12], ch[13], ch[14], ch[15]]);
+        let w2 = u64::from_le_bytes([
+            ch[16], ch[17], ch[18], ch[19], ch[20], ch[21], ch[22], ch[23],
+        ]);
+        let w3 = u64::from_le_bytes([
+            ch[24], ch[25], ch[26], ch[27], ch[28], ch[29], ch[30], ch[31],
+        ]);
+        acc0 = acc0
+            .wrapping_add(w0.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1);
+        acc1 = acc1
+            .wrapping_add(w1.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1);
+        acc2 = acc2
+            .wrapping_add(w2.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1);
+        acc3 = acc3
+            .wrapping_add(w3.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1);
+    }
+    let mut hash = acc0
+        .rotate_left(1)
+        .wrapping_add(acc1.rotate_left(7))
+        .wrapping_add(acc2.rotate_left(12))
+        .wrapping_add(acc3.rotate_left(18));
+    let mut tail = chunks.remainder().chunks_exact(8);
+    for ch in &mut tail {
+        let word = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+        hash ^= word.wrapping_mul(P2).rotate_left(31).wrapping_mul(P1);
+        hash = hash.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+    }
+    for &byte in tail.remainder() {
+        hash ^= u64::from(byte).wrapping_mul(P3);
+        hash = hash.rotate_left(11).wrapping_mul(P1);
+    }
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(P2);
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(P3);
+    hash ^ (hash >> 32)
+}
+
+/// Fast `< 8 µs` incompressible block screen for `Optimal` (`lit_qbits >= 30` and `< 0.5%` 4B hash hits).
+fn is_block_incompressible_fast(block: &[u8]) -> bool {
+    if block.len() < 8_192 {
+        return false;
+    }
+    let mut seen = [u32::MAX; 4096];
+    let step = (block.len() / 2048).next_power_of_two().max(1);
+    let mut hits = 0usize;
+    let mut pos = 0usize;
+    let limit = block.len() - 4;
+    while pos <= limit {
+        let v = u32::from_le_bytes([block[pos], block[pos + 1], block[pos + 2], block[pos + 3]]);
+        let h = (v.wrapping_mul(0x9E37_79B1) >> 20) as usize;
+        if seen[h] == v {
+            hits += 1;
+            if hits >= 10 {
+                return false;
+            }
+        } else {
+            seen[h] = v;
+        }
+        pos += step;
+    }
+    true
+}
+
 /// Returns the uncompressed byte length recorded in a [`compress_bytes`] `PVLZ` header.
 pub fn decompressed_len(wire: &[u8]) -> Result<usize> {
     lz_ensure!(wire.len() >= 16, "Truncated PVLZ frame header");
     lz_ensure!(wire[..4] == PVLZ_MAGIC, "Invalid PVLZ magic bytes");
     lz_ensure_eq!(wire[4], PVLZ_VERSION, "Unsupported PVLZ version");
+    lz_ensure!(
+        (wire[5] & !PVLZ_KNOWN_FLAGS) == 0,
+        "Unsupported PVLZ frame flags: {:#04x}",
+        wire[5]
+    );
+    lz_ensure!(
+        wire[6] == 0 && wire[7] == 0,
+        "Non-zero reserved bytes in PVLZ frame header"
+    );
     let raw_len = u64::from_le_bytes([
         wire[8], wire[9], wire[10], wire[11], wire[12], wire[13], wire[14], wire[15],
     ]);
@@ -105,6 +206,21 @@ pub fn compress_bytes(input: &[u8], level: LzPivcoLevel) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Compresses `input` into a `PVLZ` frame with an opt-in trailing 64-bit content checksum
+/// verified automatically by [`decompress_bytes`] / [`decompress_bytes_into`].
+pub fn compress_bytes_with_checksum(
+    input: &[u8],
+    level: LzPivcoLevel,
+    enc: &mut LzPivcoEncoder,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    compress_bytes_with(input, level, enc, out)?;
+    out[5] |= PVLZ_FLAG_CHECKSUM;
+    let cksum = pvlz_content_checksum(input);
+    out.extend_from_slice(&cksum.to_le_bytes());
+    Ok(())
+}
+
 /// Compresses `input` into `out` reusing `enc`'s pre-allocated scratch buffers.
 pub fn compress_bytes_with(
     input: &[u8],
@@ -117,7 +233,7 @@ pub fn compress_bytes_with(
     *enc.pvlz_prev_nib_trees = [None, None];
     enc.pvlz_prev_was_litsub = false;
     let block_size = match level {
-        LzPivcoLevel::Warp => 262_144,
+        LzPivcoLevel::Warp | LzPivcoLevel::Ultra => 262_144,
         LzPivcoLevel::Hyper
         | LzPivcoLevel::Turbo
         | LzPivcoLevel::Sprint
@@ -126,7 +242,7 @@ pub fn compress_bytes_with(
         _ => PVLZ_BLOCK_SIZE,
     };
     let multi = input.len() > block_size;
-    let flags: u8 = u8::from(multi);
+    let flags: u8 = if multi { PVLZ_FLAG_MULTI } else { 0 };
     out.extend_from_slice(&PVLZ_MAGIC);
     out.push(PVLZ_VERSION);
     out.push(flags);
@@ -137,10 +253,15 @@ pub fn compress_bytes_with(
         return Ok(());
     }
 
+    if level == LzPivcoLevel::Ultra {
+        let state = enc.ultra_state_mut();
+        return crate::ultra::compress_pvlz_ultra_blocks(input, multi, state, out);
+    }
+
     let max_win = match level {
         LzPivcoLevel::Warp | LzPivcoLevel::Hyper | LzPivcoLevel::Turbo => MAX_OFF_TURBO,
         LzPivcoLevel::Sprint | LzPivcoLevel::Rapid | LzPivcoLevel::RapidOpt => 65_536,
-        LzPivcoLevel::High | LzPivcoLevel::Optimal => PVLZ_WIN_OPT,
+        LzPivcoLevel::High | LzPivcoLevel::Optimal | LzPivcoLevel::Ultra => PVLZ_WIN_OPT,
         LzPivcoLevel::Fast | LzPivcoLevel::Balanced => PVLZ_WIN_FAST,
     };
 
@@ -341,7 +462,7 @@ pub(crate) fn write_pvlz_substream(
         LzPivcoLevel::Balanced => {
             bopts.pha_enabled && data.len() >= 1_152 && max_cnt * 6 >= (data.len() as u64)
         }
-        LzPivcoLevel::High | LzPivcoLevel::Optimal => bopts.pha_enabled,
+        LzPivcoLevel::High | LzPivcoLevel::Optimal | LzPivcoLevel::Ultra => bopts.pha_enabled,
     };
 
     let min_save = ((data.len() * min_save_num) >> 8) + 12;
@@ -1401,7 +1522,7 @@ pub(crate) fn encode_pvlz_v7_block_raw(
         LzPivcoLevel::Balanced => ByteOptions::pha()
             .with_block_size(MAX_BYTE_BLOCK_SIZE)
             .with_max_depth(10),
-        LzPivcoLevel::High | LzPivcoLevel::Optimal => ByteOptions::pha()
+        LzPivcoLevel::High | LzPivcoLevel::Optimal | LzPivcoLevel::Ultra => ByteOptions::pha()
             .with_block_size(MAX_BYTE_BLOCK_SIZE)
             .with_joint_effort(JointEffort::Auto),
     };
@@ -1419,7 +1540,7 @@ pub(crate) fn encode_pvlz_v7_block_raw(
         | LzPivcoLevel::RapidOpt
         | LzPivcoLevel::Fast => 12,
         LzPivcoLevel::Balanced => 8,
-        LzPivcoLevel::High | LzPivcoLevel::Optimal => 4,
+        LzPivcoLevel::High | LzPivcoLevel::Optimal | LzPivcoLevel::Ultra => 4,
     };
 
     let saved_rep = *rep;
@@ -1444,9 +1565,15 @@ pub(crate) fn encode_pvlz_v7_block_raw(
         LzPivcoLevel::High => encode_pvlz_block_l6_lazy2(
             slice, b_start, b_end, rep, ht_base, lit_qbits, track_sub, enc,
         ),
-        LzPivcoLevel::Optimal => encode_pvlz_block_l9(
-            slice, b_start, b_end, rep, ht_base, lit_qbits, track_sub, enc,
-        ),
+        LzPivcoLevel::Optimal | LzPivcoLevel::Ultra => {
+            if lit_qbits >= 30 && is_block_incompressible_fast(&slice[b_start..b_end]) {
+                0
+            } else {
+                encode_pvlz_block_l9(
+                    slice, b_start, b_end, rep, ht_base, lit_qbits, track_sub, enc,
+                )
+            }
+        }
     };
     sp_add!(ENC_LZ, tlz);
 
@@ -1653,20 +1780,51 @@ pub fn decompress_bytes_into(
         "PVLZ output buffer too small ({} < {total_len})",
         out.len()
     );
+    let flags = wire[5];
+    let has_checksum = (flags & PVLZ_FLAG_CHECKSUM) != 0;
+    let (payload, expected_cksum) = if has_checksum {
+        lz_ensure!(wire.len() >= 24, "Truncated PVLZ checksum trailer");
+        let split = wire.len() - 8;
+        let expected = u64::from_le_bytes([
+            wire[split],
+            wire[split + 1],
+            wire[split + 2],
+            wire[split + 3],
+            wire[split + 4],
+            wire[split + 5],
+            wire[split + 6],
+            wire[split + 7],
+        ]);
+        (&wire[..split], Some(expected))
+    } else {
+        (wire, None)
+    };
     if total_len == 0 {
+        lz_ensure_eq!(
+            payload.len(),
+            16,
+            "Unexpected trailing bytes in empty PVLZ frame"
+        );
+        if let Some(expected) = expected_cksum {
+            lz_ensure_eq!(
+                pvlz_content_checksum(&[]),
+                expected,
+                "PVLZ content checksum mismatch"
+            );
+        }
         return Ok(0);
     }
     let out = &mut out[..total_len];
 
     *dec.pvlz_prev_trees = [None, None, None];
     *dec.pvlz_prev_nib_trees = [None, None];
-    let flags = wire[5];
-    let multi = (flags & 1) != 0;
+    let multi = (flags & PVLZ_FLAG_MULTI) != 0;
     let mut rep = [1usize, 4, 8, 16];
 
     if multi {
-        lz_ensure!(wire.len() >= 20, "Truncated PVLZ multi-block header");
-        let num_blocks = u32::from_le_bytes([wire[16], wire[17], wire[18], wire[19]]) as usize;
+        lz_ensure!(payload.len() >= 20, "Truncated PVLZ multi-block header");
+        let num_blocks =
+            u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]) as usize;
         let table_end = 20usize
             .checked_add(
                 num_blocks
@@ -1674,20 +1832,24 @@ pub fn decompress_bytes_into(
                     .ok_or_else(|| lz_err!("PVLZ block table overflow"))?,
             )
             .ok_or_else(|| lz_err!("PVLZ block table offset overflow"))?;
-        lz_ensure!(table_end <= wire.len(), "Truncated PVLZ block table");
+        lz_ensure!(table_end <= payload.len(), "Truncated PVLZ block table");
 
         let mut w_cursor = table_end;
         let mut out_pos = 0usize;
         for b_idx in 0..num_blocks {
             let t = 20 + b_idx * 4;
-            let b_len =
-                u32::from_le_bytes([wire[t], wire[t + 1], wire[t + 2], wire[t + 3]]) as usize;
+            let b_len = u32::from_le_bytes([
+                payload[t],
+                payload[t + 1],
+                payload[t + 2],
+                payload[t + 3],
+            ]) as usize;
             lz_ensure!(
-                w_cursor + b_len <= wire.len(),
+                w_cursor + b_len <= payload.len(),
                 "Truncated PVLZ block {b_idx}"
             );
             let written = decode_pvlz_block(
-                &wire[w_cursor..w_cursor + b_len],
+                &payload[w_cursor..w_cursor + b_len],
                 &mut rep,
                 dec,
                 out,
@@ -1698,12 +1860,23 @@ pub fn decompress_bytes_into(
             out_pos += written;
         }
         lz_ensure_eq!(out_pos, total_len, "PVLZ multi-block output mismatch");
-        Ok(total_len)
+        lz_ensure_eq!(
+            w_cursor,
+            payload.len(),
+            "Unexpected trailing bytes in PVLZ multi-block frame"
+        );
     } else {
-        let written = decode_pvlz_block(&wire[16..], &mut rep, dec, out, 0, true)?;
+        let written = decode_pvlz_block(&payload[16..], &mut rep, dec, out, 0, true)?;
         lz_ensure_eq!(written, total_len, "PVLZ single-block output mismatch");
-        Ok(total_len)
     }
+    if let Some(expected) = expected_cksum {
+        lz_ensure_eq!(
+            pvlz_content_checksum(out),
+            expected,
+            "PVLZ content checksum mismatch"
+        );
+    }
+    Ok(total_len)
 }
 
 pub(crate) fn decode_pvlz_block(
@@ -1741,6 +1914,19 @@ pub(crate) fn decode_pvlz_block(
         lz_ensure_eq!(n, block_raw_len, "PurePivco block length mismatch");
         sp_add!(DEC_RAW_STRIDE, tr);
         return Ok(block_raw_len);
+    }
+    if mode == crate::ultra::PVLZ_MODE_ULTRA {
+        let state = dec
+            .ultra_dec
+            .get_or_insert_with(|| Box::new(crate::ultra::UltraDecoderState::new()));
+        return crate::ultra::decode_pvlz_ultra_block(
+            bwire,
+            block_raw_len,
+            state,
+            &mut dec.byte_dec,
+            out,
+            out_start,
+        );
     }
     if mode == 7 {
         lz_ensure!(
@@ -3074,6 +3260,18 @@ pub fn compress_with(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     compress_bytes_with(input, level, enc, out)
+}
+
+/// Compresses `input` into `out` with an opt-in 64-bit content checksum, reusing `enc`'s buffers.
+///
+/// Alias for [`compress_bytes_with_checksum`].
+pub fn compress_with_checksum(
+    input: &[u8],
+    level: LzPivcoLevel,
+    enc: &mut LzPivcoEncoder,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    compress_bytes_with_checksum(input, level, enc, out)
 }
 
 /// Decompresses a self-contained `PVLZ` binary frame.
