@@ -7,6 +7,7 @@ High-performance `LZ77` / `PVLZ` / columnar `LZ` / 4 KiB random-access `RLZ` com
 - **10 Pareto-Optimal `PVLZ` Byte-Stream Tiers (`Level::Warp` → `Level::Optimal`)**: spans `> 15 GB/s` raw NEON PAK decode through `16 MiB` optimal-DP `PIVCO-PHA` + `litsub` + reversible pre-filters (`T2d`, `E8/E9` BCJ, stride transpose, `BF16` stride-2 split).
 - **Columnar Block Codec (`lz::column`)**: column-wide LCP stripping, self-financing trained shared dictionaries (`train_dictionary` / `Dict`), `OP-PHA` compressed-domain prefix/range predicate pushdown, and block-lazy random row access (`Column::get_row_into`, `decode_selected_into`).
 - **4 KiB Random-Access Relative Lempel-Ziv (`lz::rlz`)**: eliminates the LZ77 backward dependency chain via a shared `<= 64 KiB` read-only reference dictionary (`RlzDict`) and `O(1)` per-page directory, decoding any 4 KiB page independently in `~0.54–1.02 µs` (`4.0–7.6 GB/s` random access).
+- **Composable Zero-Copy Transforms (`lz::transform`)**: standalone reversible block pre-filters (`Prefilter`) and stateless `64 KiB` 6-stream LZ splitting/execution (`split_into`, `execute`, `execute_with`) for per-stream custom coding and zero-copy borrowed raw slices.
 
 ## `PVLZ` Compression Tiers
 
@@ -68,6 +69,7 @@ assert_eq!(page0, &input[..PAGE_SIZE.min(input.len())]);
 - `src/column.rs` — Columnar block codec (`Column` / `ColumnEncoder` / `ColumnDecoder`), shared dictionaries (`Dict`, `train_dictionary`), and reusable encoder/decoder state.
 - `src/rlz.rs` — 4 KiB random-access Relative Lempel-Ziv (`RlzDict`, `RlzArchive`, `RlzOptions`, `RlzMode`, `RlzScratch`).
 - `src/stage_prof.rs` — Optional per-stage nanosecond counters (`--features stage-prof`).
+- `src/transform.rs` — Composable zero-copy LZ77 stream-splitting (`split_into`, `execute`, `execute_with`) and reversible block pre-filters (`Prefilter`).
 
 ## License
 

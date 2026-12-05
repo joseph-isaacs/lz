@@ -236,49 +236,62 @@ pub(crate) fn apply_pvlz_block_filter(src: &[u8], abs_offset: usize, fid: u8, ds
             }
         }
         s if s == 4 || s == 8 || s == 16 || s == 28 => {
-            let stride = usize::from(s);
-            let rows = n / stride;
-            let m = rows * stride;
-            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            if stride == 4 && rows >= 16 {
-                use core::arch::aarch64::vld4q_u8;
-                use core::arch::aarch64::vst1q_u8;
-                let sp = src.as_ptr();
-                let dp = dst.as_mut_ptr();
-                let mut r = 0usize;
-                while r + 16 <= rows {
-                    unsafe {
-                        let quad = vld4q_u8(sp.add(r * 4));
-                        vst1q_u8(dp.add(r), quad.0);
-                        vst1q_u8(dp.add(rows + r), quad.1);
-                        vst1q_u8(dp.add(2 * rows + r), quad.2);
-                        vst1q_u8(dp.add(3 * rows + r), quad.3);
-                    }
-                    r += 16;
-                }
-                while r < rows {
-                    dst[r] = src[r * 4];
-                    dst[rows + r] = src[r * 4 + 1];
-                    dst[2 * rows + r] = src[r * 4 + 2];
-                    dst[3 * rows + r] = src[r * 4 + 3];
-                    r += 1;
-                }
-                if m < n {
-                    dst[m..n].copy_from_slice(&src[m..n]);
-                }
-                return;
-            }
-            for col in 0..stride {
-                let out_base = col * rows;
-                for r in 0..rows {
-                    dst[out_base + r] = src[r * stride + col];
-                }
-            }
-            if m < n {
-                dst[m..n].copy_from_slice(&src[m..n]);
-            }
+            apply_transpose_stride(src, usize::from(s), dst);
         }
         _ => unreachable!(),
+    }
+}
+
+/// Transposes fixed-width `stride`-byte records in `src` into column-major order in `dst`.
+///
+/// Falls back to a plain copy when `stride <= 1` or `src.len() < stride`.
+pub(crate) fn apply_transpose_stride(src: &[u8], stride: usize, dst: &mut Vec<u8>) {
+    let n = src.len();
+    dst.clear();
+    dst.resize(n, 0);
+    if stride <= 1 || n < stride {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let rows = n / stride;
+    let m = rows * stride;
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if stride == 4 && rows >= 16 {
+        use core::arch::aarch64::vld4q_u8;
+        use core::arch::aarch64::vst1q_u8;
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut r = 0usize;
+        while r + 16 <= rows {
+            unsafe {
+                let quad = vld4q_u8(sp.add(r * 4));
+                vst1q_u8(dp.add(r), quad.0);
+                vst1q_u8(dp.add(rows + r), quad.1);
+                vst1q_u8(dp.add(2 * rows + r), quad.2);
+                vst1q_u8(dp.add(3 * rows + r), quad.3);
+            }
+            r += 16;
+        }
+        while r < rows {
+            dst[r] = src[r * 4];
+            dst[rows + r] = src[r * 4 + 1];
+            dst[2 * rows + r] = src[r * 4 + 2];
+            dst[3 * rows + r] = src[r * 4 + 3];
+            r += 1;
+        }
+        if m < n {
+            dst[m..n].copy_from_slice(&src[m..n]);
+        }
+        return;
+    }
+    for col in 0..stride {
+        let out_base = col * rows;
+        for r in 0..rows {
+            dst[out_base + r] = src[r * stride + col];
+        }
+    }
+    if m < n {
+        dst[m..n].copy_from_slice(&src[m..n]);
     }
 }
 
@@ -357,51 +370,61 @@ pub(crate) fn undo_pvlz_block_filter(
             Ok(())
         }
         s if s == 4 || s == 8 || s == 16 || s == 28 => {
-            let stride = usize::from(s);
-            let rows = n / stride;
-            let m = rows * stride;
-            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            if stride == 4 && rows >= 16 {
-                use core::arch::aarch64::uint8x16x4_t;
-                use core::arch::aarch64::vld1q_u8;
-                use core::arch::aarch64::vst4q_u8;
-                let sp = src.as_ptr();
-                let dp = dst.as_mut_ptr();
-                let mut r = 0usize;
-                while r + 16 <= rows {
-                    unsafe {
-                        let c0 = vld1q_u8(sp.add(r));
-                        let c1 = vld1q_u8(sp.add(rows + r));
-                        let c2 = vld1q_u8(sp.add(2 * rows + r));
-                        let c3 = vld1q_u8(sp.add(3 * rows + r));
-                        vst4q_u8(dp.add(r * 4), uint8x16x4_t(c0, c1, c2, c3));
-                    }
-                    r += 16;
-                }
-                while r < rows {
-                    dst[r * 4] = src[r];
-                    dst[r * 4 + 1] = src[rows + r];
-                    dst[r * 4 + 2] = src[2 * rows + r];
-                    dst[r * 4 + 3] = src[3 * rows + r];
-                    r += 1;
-                }
-                if m < n {
-                    dst[m..n].copy_from_slice(&src[m..n]);
-                }
-                return Ok(());
-            }
-            for col in 0..stride {
-                let in_base = col * rows;
-                for r in 0..rows {
-                    dst[r * stride + col] = src[in_base + r];
-                }
-            }
-            if m < n {
-                dst[m..n].copy_from_slice(&src[m..n]);
-            }
+            undo_transpose_stride(src, usize::from(s), dst);
             Ok(())
         }
         _ => Err(lz_err!("Invalid PVLZ block filter {fid}")),
+    }
+}
+
+/// Inverse of [`apply_transpose_stride`]: restores row-major `stride`-byte records into `dst`.
+pub(crate) fn undo_transpose_stride(src: &[u8], stride: usize, dst: &mut [u8]) {
+    let n = src.len();
+    debug_assert_eq!(dst.len(), n);
+    if stride <= 1 || n < stride {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let rows = n / stride;
+    let m = rows * stride;
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if stride == 4 && rows >= 16 {
+        use core::arch::aarch64::uint8x16x4_t;
+        use core::arch::aarch64::vld1q_u8;
+        use core::arch::aarch64::vst4q_u8;
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut r = 0usize;
+        while r + 16 <= rows {
+            unsafe {
+                let c0 = vld1q_u8(sp.add(r));
+                let c1 = vld1q_u8(sp.add(rows + r));
+                let c2 = vld1q_u8(sp.add(2 * rows + r));
+                let c3 = vld1q_u8(sp.add(3 * rows + r));
+                vst4q_u8(dp.add(r * 4), uint8x16x4_t(c0, c1, c2, c3));
+            }
+            r += 16;
+        }
+        while r < rows {
+            dst[r * 4] = src[r];
+            dst[r * 4 + 1] = src[rows + r];
+            dst[r * 4 + 2] = src[2 * rows + r];
+            dst[r * 4 + 3] = src[3 * rows + r];
+            r += 1;
+        }
+        if m < n {
+            dst[m..n].copy_from_slice(&src[m..n]);
+        }
+        return;
+    }
+    for col in 0..stride {
+        let in_base = col * rows;
+        for r in 0..rows {
+            dst[r * stride + col] = src[in_base + r];
+        }
+    }
+    if m < n {
+        dst[m..n].copy_from_slice(&src[m..n]);
     }
 }
 

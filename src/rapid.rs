@@ -78,15 +78,143 @@ pub(crate) fn read_rapid_len_overflow(extra_len: &[u8], el_pos: &mut usize) -> R
     }
 }
 
-pub(crate) fn encode_pvlz_rapid_block<const ENTROPY: bool>(
+/// Zero-cost sequence sink shared between packed `PVLZ mode = 10` and split-stream `transform`.
+pub(crate) trait RapidSeqSink {
+    fn reserve_for_block(&mut self, block_len: usize, max_seqs: usize);
+
+    /// # Safety
+    /// `lit_src` must be valid for `ll` bytes (and `16` bytes if `slice_rem >= 16`).
+    unsafe fn push_seq(
+        &mut self,
+        lit_src: *const u8,
+        ll: usize,
+        ml_m4: usize,
+        off_m1: u16,
+        slice_rem: usize,
+    );
+
+    /// # Safety
+    /// `tail_src` must be valid for `tail_len` bytes.
+    unsafe fn finish(&mut self, tail_src: *const u8, tail_len: usize) -> (usize, usize);
+}
+
+struct PackedRapidSink<'a> {
+    literals: &'a mut Vec<u8>,
+    seq_tok_buf: &'a mut Vec<u8>,
+    raw_bits_buf: &'a mut Vec<u8>,
+    extra_len_buf: &'a mut Vec<u8>,
+    lit_base: *mut u8,
+    tok_base: *mut u8,
+    lit_p: *mut u8,
+    tok_p: *mut u8,
+    offs_p: *mut [u8; 2],
+}
+
+impl<'a> PackedRapidSink<'a> {
+    #[inline(always)]
+    fn new(
+        literals: &'a mut Vec<u8>,
+        seq_tok_buf: &'a mut Vec<u8>,
+        raw_bits_buf: &'a mut Vec<u8>,
+        extra_len_buf: &'a mut Vec<u8>,
+    ) -> Self {
+        Self {
+            literals,
+            seq_tok_buf,
+            raw_bits_buf,
+            extra_len_buf,
+            lit_base: core::ptr::null_mut(),
+            tok_base: core::ptr::null_mut(),
+            lit_p: core::ptr::null_mut(),
+            tok_p: core::ptr::null_mut(),
+            offs_p: core::ptr::null_mut(),
+        }
+    }
+}
+
+impl RapidSeqSink for PackedRapidSink<'_> {
+    #[inline(always)]
+    fn reserve_for_block(&mut self, block_len: usize, max_seqs: usize) {
+        self.literals.clear();
+        self.literals.reserve(block_len + WILDCOPY_SLACK + 32);
+        self.seq_tok_buf.clear();
+        self.seq_tok_buf.reserve(max_seqs);
+        self.raw_bits_buf.clear();
+        self.raw_bits_buf.reserve(max_seqs * 2);
+        self.extra_len_buf.clear();
+        self.lit_base = self.literals.as_mut_ptr();
+        self.tok_base = self.seq_tok_buf.as_mut_ptr();
+        self.lit_p = self.lit_base;
+        self.tok_p = self.tok_base;
+        self.offs_p = self.raw_bits_buf.as_mut_ptr().cast::<[u8; 2]>();
+    }
+
+    #[inline(always)]
+    unsafe fn push_seq(
+        &mut self,
+        lit_src: *const u8,
+        ll: usize,
+        ml_m4: usize,
+        off_m1: u16,
+        slice_rem: usize,
+    ) {
+        unsafe {
+            if ll > 0 {
+                if ll <= 16 && slice_rem >= 16 {
+                    self.lit_p
+                        .cast::<u128>()
+                        .write_unaligned(lit_src.cast::<u128>().read_unaligned());
+                } else {
+                    core::ptr::copy_nonoverlapping(lit_src, self.lit_p, ll);
+                }
+                self.lit_p = self.lit_p.add(ll);
+            }
+            let ll4 = if ll < 15 {
+                ll as u8
+            } else {
+                push_rapid_len_overflow(ll - 15, self.extra_len_buf);
+                15
+            };
+            let ml4 = if ml_m4 < 15 {
+                ml_m4 as u8
+            } else {
+                push_rapid_len_overflow(ml_m4 - 15, self.extra_len_buf);
+                15
+            };
+            *self.tok_p = (ll4 << 4) | ml4;
+            self.tok_p = self.tok_p.add(1);
+            self.offs_p.write(off_m1.to_le_bytes());
+            self.offs_p = self.offs_p.add(1);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn finish(&mut self, tail_src: *const u8, tail_len: usize) -> (usize, usize) {
+        unsafe {
+            let num_seqs = self.tok_p.offset_from(self.tok_base) as usize;
+            let mut lit_total = self.lit_p.offset_from(self.lit_base) as usize;
+            if tail_len > 0 {
+                core::ptr::copy_nonoverlapping(tail_src, self.lit_p, tail_len);
+                lit_total += tail_len;
+            }
+            self.literals.set_len(lit_total);
+            self.seq_tok_buf.set_len(num_seqs);
+            self.raw_bits_buf.set_len(num_seqs * 2);
+            (num_seqs, lit_total)
+        }
+    }
+}
+
+/// Stateless `64 KiB` 2-way `4B` hash + 1-step lazy matchfinder shared by `Rapid` and
+/// `transform::MatchMode::Fast`.
+pub(crate) fn find_pvlz_rapid_seqs<const ENTROPY: bool, S: RapidSeqSink>(
     slice: &[u8],
     b_start: usize,
     b_end: usize,
-    lit_qbits: isize,
     ht_base: u32,
-    enc: &mut LzPivcoEncoder,
-    out: &mut Vec<u8>,
-) -> Result<()> {
+    sht: &mut [u32],
+    sink: &mut S,
+) -> (usize, usize) {
     const MAX_OFF_RAPID: usize = 65_536;
 
     #[inline(always)]
@@ -133,42 +261,21 @@ pub(crate) fn encode_pvlz_rapid_block<const ENTROPY: bool>(
         (best_len, best_off)
     }
 
-    let block = &slice[b_start..b_end];
-    let block_len = block.len();
-    if block_len < 64 {
-        out.push(0);
-        out.extend_from_slice(&(block_len as u32).to_le_bytes());
-        out.extend_from_slice(block);
-        return Ok(());
-    }
-
-    let _ = lit_qbits;
+    let block_len = b_end - b_start;
     let max_seqs = block_len / MIN_MATCH + 8;
-    enc.literals.clear();
-    enc.literals.reserve(block_len + WILDCOPY_SLACK + 32);
-    enc.seq_tok_buf.clear();
-    enc.seq_tok_buf.reserve(max_seqs);
-    enc.raw_bits_buf.clear();
-    enc.raw_bits_buf.reserve(max_seqs * 2);
-    enc.extra_len_buf.clear();
-
-    let mut sht_vec = core::mem::take(&mut enc.pvlz_short_ht);
-    let sht = &mut sht_vec[..131_072]; // 2-way `64K x 2` `4B` hash!
-
-    let lit_base = enc.literals.as_mut_ptr();
-    let tok_base = enc.seq_tok_buf.as_mut_ptr();
-    let offs_base = enc.raw_bits_buf.as_mut_ptr().cast::<[u8; 2]>();
-    let mut lit_p = lit_base;
-    let mut tok_p = tok_base;
-    let mut offs_p = offs_base;
+    sink.reserve_for_block(block_len, max_seqs);
 
     let base_ptr = slice.as_ptr();
+    if block_len < 8 {
+        return unsafe { sink.finish(base_ptr.add(b_start), block_len) };
+    }
+
+    let sht = &mut sht[..131_072]; // 2-way `64K x 2` `4B` hash!
     let fast_limit = b_end - 8;
     let mut anchor = b_start;
     let mut pos = b_start;
     let mut misses = 0usize;
 
-    let tlz = sp_now!();
     while pos < fast_limit {
         let cur8 = unsafe { read_u64_le_ptr(base_ptr.add(pos)) };
         let (mut best_len, mut best_off) =
@@ -190,33 +297,13 @@ pub(crate) fn encode_pvlz_rapid_block<const ENTROPY: bool>(
 
             let ll = best_pos - anchor;
             unsafe {
-                if ll > 0 {
-                    if ll <= 16 && anchor + 16 <= slice.len() {
-                        lit_p
-                            .cast::<u128>()
-                            .write_unaligned(base_ptr.add(anchor).cast::<u128>().read_unaligned());
-                    } else {
-                        core::ptr::copy_nonoverlapping(base_ptr.add(anchor), lit_p, ll);
-                    }
-                    lit_p = lit_p.add(ll);
-                }
-                let ll4 = if ll < 15 {
-                    ll as u8
-                } else {
-                    push_rapid_len_overflow(ll - 15, &mut enc.extra_len_buf);
-                    15
-                };
-                let ml_m4 = best_len - MIN_MATCH;
-                let ml4 = if ml_m4 < 15 {
-                    ml_m4 as u8
-                } else {
-                    push_rapid_len_overflow(ml_m4 - 15, &mut enc.extra_len_buf);
-                    15
-                };
-                *tok_p = (ll4 << 4) | ml4;
-                tok_p = tok_p.add(1);
-                offs_p.write(((best_off - 1) as u16).to_le_bytes());
-                offs_p = offs_p.add(1);
+                sink.push_seq(
+                    base_ptr.add(anchor),
+                    ll,
+                    best_len - MIN_MATCH,
+                    (best_off - 1) as u16,
+                    slice.len() - anchor,
+                );
             }
 
             let end = best_pos + best_len;
@@ -236,20 +323,38 @@ pub(crate) fn encode_pvlz_rapid_block<const ENTROPY: bool>(
         pos += 1 + (misses >> 4);
     }
 
-    let num_seqs = unsafe { tok_p.offset_from(tok_base) as usize };
-    let mut lit_total = unsafe { lit_p.offset_from(lit_base) as usize };
-    if anchor < b_end {
-        let rem = b_end - anchor;
-        unsafe {
-            core::ptr::copy_nonoverlapping(base_ptr.add(anchor), lit_p, rem);
-        }
-        lit_total += rem;
+    unsafe { sink.finish(base_ptr.add(anchor), b_end - anchor) }
+}
+
+pub(crate) fn encode_pvlz_rapid_block<const ENTROPY: bool>(
+    slice: &[u8],
+    b_start: usize,
+    b_end: usize,
+    lit_qbits: isize,
+    ht_base: u32,
+    enc: &mut LzPivcoEncoder,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let block = &slice[b_start..b_end];
+    let block_len = block.len();
+    if block_len < 64 {
+        out.push(0);
+        out.extend_from_slice(&(block_len as u32).to_le_bytes());
+        out.extend_from_slice(block);
+        return Ok(());
     }
-    unsafe {
-        enc.literals.set_len(lit_total);
-        enc.seq_tok_buf.set_len(num_seqs);
-        enc.raw_bits_buf.set_len(num_seqs * 2);
-    }
+
+    let mut sht_vec = core::mem::take(&mut enc.pvlz_short_ht);
+    let tlz = sp_now!();
+    let (num_seqs, lit_total) = {
+        let mut sink = PackedRapidSink::new(
+            &mut enc.literals,
+            &mut enc.seq_tok_buf,
+            &mut enc.raw_bits_buf,
+            &mut enc.extra_len_buf,
+        );
+        find_pvlz_rapid_seqs::<ENTROPY, _>(slice, b_start, b_end, ht_base, &mut sht_vec, &mut sink)
+    };
     enc.pvlz_short_ht = sht_vec;
     sp_add!(ENC_LZ, tlz);
 
@@ -418,22 +523,67 @@ pub(crate) fn relax_sprint_const_span(
     }
 }
 
-/// Optimal-parse `64 KiB` stateless-offset encoder (`mode = 10` with raw or `PIVCO-PH` streams).
+/// Builds a standalone per-byte literal price table (quarter-bits, clamped to `4..=42`)
+/// matching [`PvlzPriceModel::build`] when no cross-block tree cache is present.
+pub(crate) fn build_standalone_lit_price_tab(block: &[u8], lit_qbits: isize) -> [u8; 256] {
+    let avg_q = (lit_qbits.clamp(18, 32)) as u8;
+    let mut lit_q = [avg_q; 256];
+    if block.len() < 512 {
+        return lit_q;
+    }
+    let mut cnt = [0u32; 256];
+    let mut total = 0u32;
+    let step = (block.len() / 4096).max(1);
+    let mut k = 0usize;
+    while k < block.len() {
+        cnt[usize::from(block[k])] += 1;
+        total += 1;
+        k += step;
+    }
+    if total > 0 {
+        let t_lg = total.max(2).ilog2();
+        let t_frac = if t_lg >= 2 {
+            (total >> (t_lg - 2)) & 3
+        } else {
+            0
+        };
+        let tot_lg4 = (t_lg * 4 + t_frac) as u8;
+        for (b, dst) in lit_q.iter_mut().enumerate() {
+            let c = cnt[b];
+            *dst = if c == 0 {
+                42
+            } else {
+                let c_lg = c.ilog2();
+                let c_frac = if c_lg >= 2 { (c >> (c_lg - 2)) & 3 } else { 0 };
+                let c_lg4 = (c_lg * 4 + c_frac) as u8;
+                tot_lg4.saturating_sub(c_lg4).clamp(4, 42)
+            };
+        }
+    }
+    lit_q
+}
+
+/// NEON Tag Row-Hash arrival-state DP matchfinder shared by `Sprint` (`ENTROPY = false`),
+/// `RapidOpt` (`ENTROPY = true`), and `transform::MatchMode::{Balanced, Optimal}`.
 ///
-/// Uses a **NEON Tag Row-Hash** (`16K × 16-way` for `Sprint`, `32K × 32-way` for `RapidOpt` —
-/// zero serial pointer chasing!), 4-byte end-gate, repeat-offset seed, dominated-position pruning,
-/// and full-span NEON piecewise-constant arrival-state DP so decode jumps directly into the
-/// 4x-batched `exec_pvlz_rapid_fast` kernel.
+/// Returns `Some((num_seqs, lit_total))`, or `None` if `!ENTROPY` triggered the early
+/// incompressible bailout (in which case `sink` is untouched).
 #[expect(clippy::too_many_lines)]
-pub(crate) fn encode_pvlz_sprint_block<const ENTROPY: bool>(
+pub(crate) fn find_pvlz_sprint_seqs<const ENTROPY: bool, S: RapidSeqSink>(
     slice: &[u8],
     b_start: usize,
     b_end: usize,
     lit_qbits: isize,
+    lit_price_tab: Option<&[u8; 256]>,
     ht_base: u32,
-    enc: &mut LzPivcoEncoder,
-    out: &mut Vec<u8>,
-) -> Result<()> {
+    r_tags: &mut [u8],
+    r_head: &mut [u8],
+    r_pos: &mut [u32],
+    dp_cost: &mut Vec<u32>,
+    dp_pick: &mut Vec<u32>,
+    match_pos_buf: &mut Vec<u32>,
+    sink: &mut S,
+) -> Option<(usize, usize)> {
     const MAX_OFF_SPRINT: usize = 65_535;
     let nice_len: usize = if ENTROPY { 192 } else { 128 };
     let fast_fwd_len: usize = 256;
@@ -441,31 +591,20 @@ pub(crate) fn encode_pvlz_sprint_block<const ENTROPY: bool>(
 
     let block = &slice[b_start..b_end];
     let block_len = block.len();
-    if block_len < 64 {
-        out.push(0);
-        out.extend_from_slice(&(block_len as u32).to_le_bytes());
-        out.extend_from_slice(block);
-        return Ok(());
+    let base_ptr = slice.as_ptr();
+    if block_len < MIN_MATCH {
+        sink.reserve_for_block(block_len, 0);
+        return Some(unsafe { sink.finish(base_ptr.add(b_start), block_len) });
     }
 
-    let price = ENTROPY.then(|| PvlzPriceModel::build(slice, b_start, b_end, lit_qbits, enc));
-    let tlz = sp_now!();
-    let mut r_tags = core::mem::take(&mut enc.pvlz_row_tags);
-    let mut r_head = core::mem::take(&mut enc.pvlz_row_head);
-    let mut r_pos = core::mem::take(&mut enc.pvlz_row_pos);
-
-    // Reuse `enc.raw_ll` as `dp_cost` and `enc.raw_ml` as `dp_pick` (zero per-block heap allocs!).
-    let mut dp_cost = core::mem::take(&mut enc.raw_ll);
     dp_cost.clear();
     dp_cost.resize(block_len + 1, u32::MAX / 2);
     // Packed `(mlen_u16 << 16) | (off_m1_u16)`; `mlen == 0` denotes a 1-byte literal transition.
-    let mut dp_pick = core::mem::take(&mut enc.raw_ml);
     if dp_pick.len() < block_len + 1 {
         dp_pick.resize(block_len + 1, 0);
     }
     dp_cost[0] = 0;
 
-    let base_ptr = slice.as_ptr();
     let max_probe_rel = block_len.saturating_sub(4);
     let mut skip_until = 0usize;
     let mut last_off = 0usize;
@@ -541,25 +680,16 @@ pub(crate) fn encode_pvlz_sprint_block<const ENTROPY: bool>(
                 true
             };
             if mid_incomp {
-                enc.pvlz_row_tags = r_tags;
-                enc.pvlz_row_head = r_head;
-                enc.pvlz_row_pos = r_pos;
-                enc.raw_ll = dp_cost;
-                enc.raw_ml = dp_pick;
-                sp_add!(ENC_LZ, tlz);
-                out.push(0);
-                out.extend_from_slice(&(block_len as u32).to_le_bytes());
-                out.extend_from_slice(block);
-                return Ok(());
+                return None;
             }
         }
         let cur_cost = dp_cost[i];
         let pos = b_start + i;
-        let lit_step = if let Some(ref p) = price {
+        let lit_step = if let Some(tab) = lit_price_tab {
             if lit_qbits > 28 {
                 32u32
             } else {
-                u32::from(p.lit_tab[usize::from(unsafe { *base_ptr.add(pos) })].min(38))
+                u32::from(tab[usize::from(unsafe { *base_ptr.add(pos) })].min(38))
             }
         } else {
             1u32
@@ -659,8 +789,8 @@ pub(crate) fn encode_pvlz_sprint_block<const ENTROPY: bool>(
                         && prev_match_pos + 1 == i
                         && cur_cost >= prev_match_cost;
                     relax_match(
-                        &mut dp_cost,
-                        &mut dp_pick,
+                        dp_cost,
+                        dp_pick,
                         i,
                         cur_cost,
                         MIN_MATCH,
@@ -752,8 +882,8 @@ pub(crate) fn encode_pvlz_sprint_block<const ENTROPY: bool>(
                             && prev_match_pos + 1 == i
                             && cur_cost >= prev_match_cost;
                         relax_match(
-                            &mut dp_cost,
-                            &mut dp_pick,
+                            dp_cost,
+                            dp_pick,
                             i,
                             cur_cost,
                             prev_best + 1,
@@ -780,12 +910,7 @@ pub(crate) fn encode_pvlz_sprint_block<const ENTROPY: bool>(
         }
     }
 
-    enc.pvlz_row_tags = r_tags;
-    enc.pvlz_row_head = r_head;
-    enc.pvlz_row_pos = r_pos;
-
-    // Backward trace reusing `enc.raw_off` (`rel_pos`) and `dp_cost` (`packed pick`) — zero allocs!
-    let mut match_pos_buf = core::mem::take(&mut enc.raw_off);
+    // Backward trace reusing `match_pos_buf` (`rel_pos`) and `dp_cost` (`packed pick`) — zero allocs!
     match_pos_buf.clear();
     dp_cost.clear();
     let mut cur_i = block_len;
@@ -802,13 +927,7 @@ pub(crate) fn encode_pvlz_sprint_block<const ENTROPY: bool>(
     }
 
     let num_seqs = match_pos_buf.len();
-    enc.literals.clear();
-    enc.literals.reserve(block_len + WILDCOPY_SLACK + 32);
-    enc.seq_tok_buf.clear();
-    enc.seq_tok_buf.reserve(num_seqs);
-    enc.raw_bits_buf.clear();
-    enc.raw_bits_buf.reserve(num_seqs * 2);
-    enc.extra_len_buf.clear();
+    sink.reserve_for_block(block_len, num_seqs);
 
     let mut anchor = b_start;
     for k in (0..num_seqs).rev() {
@@ -817,35 +936,91 @@ pub(crate) fn encode_pvlz_sprint_block<const ENTROPY: bool>(
         let mlen = (pick >> 16) as usize;
         let off_m1 = (pick & 0xFFFF) as u16;
         let ll = mpos - anchor;
-        if ll > 0 {
-            enc.literals.extend_from_slice(&slice[anchor..mpos]);
+        unsafe {
+            sink.push_seq(
+                base_ptr.add(anchor),
+                ll,
+                mlen - MIN_MATCH,
+                off_m1,
+                slice.len() - anchor,
+            );
         }
-        let ll4 = if ll < 15 {
-            ll as u8
-        } else {
-            push_rapid_len_overflow(ll - 15, &mut enc.extra_len_buf);
-            15
-        };
-        let ml_m4 = mlen - MIN_MATCH;
-        let ml4 = if ml_m4 < 15 {
-            ml_m4 as u8
-        } else {
-            push_rapid_len_overflow(ml_m4 - 15, &mut enc.extra_len_buf);
-            15
-        };
-        enc.seq_tok_buf.push((ll4 << 4) | ml4);
-        enc.raw_bits_buf.extend_from_slice(&off_m1.to_le_bytes());
         anchor = mpos + mlen;
     }
+    Some(unsafe { sink.finish(base_ptr.add(anchor), b_end - anchor) })
+}
+
+/// Optimal-parse `64 KiB` stateless-offset encoder (`mode = 10` with raw or `PIVCO-PH` streams).
+///
+/// Uses a **NEON Tag Row-Hash** (`16K × 16-way` for `Sprint`, `32K × 32-way` for `RapidOpt` —
+/// zero serial pointer chasing!), 4-byte end-gate, repeat-offset seed, dominated-position pruning,
+/// and full-span NEON piecewise-constant arrival-state DP so decode jumps directly into the
+/// 4x-batched `exec_pvlz_rapid_fast` kernel.
+#[expect(clippy::too_many_lines)]
+pub(crate) fn encode_pvlz_sprint_block<const ENTROPY: bool>(
+    slice: &[u8],
+    b_start: usize,
+    b_end: usize,
+    lit_qbits: isize,
+    ht_base: u32,
+    enc: &mut LzPivcoEncoder,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let block = &slice[b_start..b_end];
+    let block_len = block.len();
+    if block_len < 64 {
+        out.push(0);
+        out.extend_from_slice(&(block_len as u32).to_le_bytes());
+        out.extend_from_slice(block);
+        return Ok(());
+    }
+
+    let price = ENTROPY.then(|| PvlzPriceModel::build(slice, b_start, b_end, lit_qbits, enc));
+    let tlz = sp_now!();
+    let mut r_tags = core::mem::take(&mut enc.pvlz_row_tags);
+    let mut r_head = core::mem::take(&mut enc.pvlz_row_head);
+    let mut r_pos = core::mem::take(&mut enc.pvlz_row_pos);
+    let mut dp_cost = core::mem::take(&mut enc.raw_ll);
+    let mut dp_pick = core::mem::take(&mut enc.raw_ml);
+    let mut match_pos_buf = core::mem::take(&mut enc.raw_off);
+
+    let res = {
+        let mut sink = PackedRapidSink::new(
+            &mut enc.literals,
+            &mut enc.seq_tok_buf,
+            &mut enc.raw_bits_buf,
+            &mut enc.extra_len_buf,
+        );
+        find_pvlz_sprint_seqs::<ENTROPY, _>(
+            slice,
+            b_start,
+            b_end,
+            lit_qbits,
+            price.as_ref().map(|p| &p.lit_tab),
+            ht_base,
+            &mut r_tags,
+            &mut r_head,
+            &mut r_pos,
+            &mut dp_cost,
+            &mut dp_pick,
+            &mut match_pos_buf,
+            &mut sink,
+        )
+    };
+    enc.pvlz_row_tags = r_tags;
+    enc.pvlz_row_head = r_head;
+    enc.pvlz_row_pos = r_pos;
     enc.raw_ll = dp_cost;
     enc.raw_ml = dp_pick;
     enc.raw_off = match_pos_buf;
-    if anchor < b_end {
-        enc.literals.extend_from_slice(&slice[anchor..b_end]);
-    }
     sp_add!(ENC_LZ, tlz);
 
-    let lit_total = enc.literals.len();
+    let Some((num_seqs, lit_total)) = res else {
+        out.push(0);
+        out.extend_from_slice(&(block_len as u32).to_le_bytes());
+        out.extend_from_slice(block);
+        return Ok(());
+    };
     let ph_lit = ByteOptions::ph()
         .with_max_depth(if lit_total >= 4096 { 10 } else { 9 })
         .with_block_size(MAX_BYTE_BLOCK_SIZE);
@@ -946,9 +1121,150 @@ pub(crate) fn encode_pvlz_sprint_block<const ENTROPY: bool>(
     Ok(())
 }
 
+/// Zero-cost stream cursor shared between packed `PVLZ mode = 10` and split-stream `transform`.
+pub(crate) trait RapidExecCursor {
+    /// Loads the next 4 match offsets (`>= 1`).
+    ///
+    /// # Safety
+    /// At least 4 sequences must remain.
+    unsafe fn load_off4(&self) -> [usize; 4];
+
+    /// Advances the offset stream pointer(s) by `n` sequences.
+    ///
+    /// # Safety
+    /// At least `n` sequences must remain.
+    unsafe fn advance_off(&mut self, n: usize);
+
+    /// Loads the next single match offset (`>= 1`).
+    ///
+    /// # Safety
+    /// At least 1 sequence must remain.
+    unsafe fn load_off1(&self) -> usize;
+
+    /// Returns `true` if a 4-sequence 1-byte-overflow batch can be safely decoded without
+    /// hitting a `0xFF` 5-byte overflow or running past the end of the extra-length stream(s).
+    ///
+    /// # Safety
+    /// Cursor pointers must remain within their originating slices.
+    unsafe fn can_batch_1b_overflow(&self) -> bool;
+
+    /// Branchlessly reads a 1-byte literal-length overflow when `is_ov == 1`, advancing by `is_ov`.
+    ///
+    /// # Safety
+    /// Must only be called inside a batch validated by [`Self::can_batch_1b_overflow`].
+    unsafe fn next_ll_ov(&mut self, is_ov: usize) -> usize;
+
+    /// Branchlessly reads a 1-byte match-length overflow when `is_ov == 1`, advancing by `is_ov`.
+    ///
+    /// # Safety
+    /// Must only be called inside a batch validated by [`Self::can_batch_1b_overflow`].
+    unsafe fn next_ml_ov(&mut self, is_ov: usize) -> usize;
+
+    /// Attempts to decode a single sequence's `(ll, ml)` when at least one nibble is `15`,
+    /// returning `None` (without mutating `self`) if a `255` 5-byte overflow or end-of-stream is hit.
+    ///
+    /// # Safety
+    /// Cursor pointers must remain within their originating slices.
+    unsafe fn try_single_ov(&mut self, ll4: usize, ml4: usize) -> Option<(usize, usize)>;
+}
+
+struct PackedRapidCursor {
+    offs_p: *const u8,
+    el_p: *const u8,
+    safe_el_end: *const u8,
+}
+
+impl RapidExecCursor for PackedRapidCursor {
+    #[inline(always)]
+    unsafe fn load_off4(&self) -> [usize; 4] {
+        let o4 = unsafe { read_u64_le_ptr(self.offs_p) };
+        [
+            ((o4 & 0xFFFF) as usize) + 1,
+            (((o4 >> 16) & 0xFFFF) as usize) + 1,
+            (((o4 >> 32) & 0xFFFF) as usize) + 1,
+            (((o4 >> 48) & 0xFFFF) as usize) + 1,
+        ]
+    }
+
+    #[inline(always)]
+    unsafe fn advance_off(&mut self, n: usize) {
+        self.offs_p = unsafe { self.offs_p.add(n * 2) };
+    }
+
+    #[inline(always)]
+    unsafe fn load_off1(&self) -> usize {
+        usize::from(u16::from_le_bytes(unsafe {
+            *(self.offs_p.cast::<[u8; 2]>())
+        })) + 1
+    }
+
+    #[inline(always)]
+    unsafe fn can_batch_1b_overflow(&self) -> bool {
+        unsafe {
+            if self.safe_el_end.offset_from(self.el_p) < 8 {
+                return false;
+            }
+            let e8 = read_u64_le_ptr(self.el_p);
+            let inv_e = !e8;
+            (inv_e.wrapping_sub(0x0101_0101_0101_0101) & !inv_e & 0x8080_8080_8080_8080) == 0
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn next_ll_ov(&mut self, is_ov: usize) -> usize {
+        unsafe {
+            let v = is_ov * usize::from(*self.el_p);
+            self.el_p = self.el_p.add(is_ov);
+            v
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn next_ml_ov(&mut self, is_ov: usize) -> usize {
+        unsafe {
+            let v = is_ov * usize::from(*self.el_p);
+            self.el_p = self.el_p.add(is_ov);
+            v
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn try_single_ov(&mut self, ll4: usize, ml4: usize) -> Option<(usize, usize)> {
+        unsafe {
+            if self.el_p >= self.safe_el_end {
+                return None;
+            }
+            let mut next_el = self.el_p;
+            let ll = if ll4 < 15 {
+                ll4
+            } else {
+                let b = usize::from(*next_el);
+                if b == 255 {
+                    return None;
+                }
+                next_el = next_el.add(1);
+                15 + b
+            };
+            let ml = MIN_MATCH
+                + if ml4 < 15 {
+                    ml4
+                } else {
+                    let b = usize::from(*next_el);
+                    if b == 255 {
+                        return None;
+                    }
+                    next_el = next_el.add(1);
+                    15 + b
+                };
+            self.el_p = next_el;
+            Some((ll, ml))
+        }
+    }
+}
+
 #[inline(never)]
 #[expect(clippy::too_many_arguments)]
-unsafe fn exec_pvlz_rapid_fast<const CHECK_OFF: bool>(
+pub(crate) unsafe fn exec_pvlz_rapid_fast<const CHECK_OFF: bool, C: RapidExecCursor>(
     out_base: *mut u8,
     mut out_p: *mut u8,
     fast_out_end: *mut u8,
@@ -956,40 +1272,30 @@ unsafe fn exec_pvlz_rapid_fast<const CHECK_OFF: bool>(
     fast_lit_end: *const u8,
     mut tok_p: *const u8,
     tok_end: *const u8,
-    mut offs_p: *const u8,
-    mut el_p: *const u8,
-    safe_el_end: *const u8,
-) -> (*mut u8, *const u8, *const u8, *const u8, *const u8, bool) {
+    cursor: &mut C,
+) -> (*mut u8, *const u8, *const u8, bool) {
     unsafe {
         while tok_p < tok_end && out_p < fast_out_end && lit_p < fast_lit_end {
             // 4x batched fast path (modeled on ZXC `DECODE_SPL_BATCH_4X`): handles BOTH
             // non-overflow batches (`ll <= 14, ml <= 18`) AND 1-byte overflow batches (`ll <= 269,
-            // ml <= 273`, verified via 1 SWAR `0xFF` peek on `el_p`), unlocking 4x batching on
+            // ml <= 273`, verified via 1 SWAR `0xFF` peek), unlocking 4x batching on
             // >99% of `RapidOpt`/`Sprint`/`Rapid` sequences!
             while tok_end.offset_from(tok_p) >= 4 && out_p < fast_out_end && lit_p < fast_lit_end {
                 let t4 = u32::from_le_bytes(*(tok_p.cast::<[u8; 4]>()));
                 let inv = !t4;
                 if (inv.wrapping_sub(0x1111_1111) & !inv & 0x8888_8888) == 0 {
-                    let o4 = read_u64_le_ptr(offs_p);
-                    for k in 0..4usize {
+                    let offs = cursor.load_off4();
+                    for (k, &off) in offs.iter().enumerate() {
                         let tok = (t4 >> (k * 8)) & 0xFF;
                         let ll4 = (tok >> 4) as usize;
                         let ml = MIN_MATCH + ((tok & 0x0F) as usize);
-                        let off = (((o4 >> (k * 16)) & 0xFFFF) as usize) + 1;
 
                         copy16_neon(out_p, lit_p);
                         let mp = out_p.add(ll4);
                         if CHECK_OFF {
                             let cur_out_pos = mp.offset_from(out_base) as usize;
                             if off > cur_out_pos {
-                                return (
-                                    out_p,
-                                    lit_p,
-                                    tok_p.add(k),
-                                    offs_p.add(k * 2),
-                                    el_p,
-                                    false,
-                                );
+                                return (out_p, lit_p, tok_p.add(k), false);
                             }
                         }
                         let sp = mp.sub(off);
@@ -1009,35 +1315,24 @@ unsafe fn exec_pvlz_rapid_fast<const CHECK_OFF: bool>(
                         out_p = mp.add(ml);
                     }
                     tok_p = tok_p.add(4);
-                    offs_p = offs_p.add(8);
+                    cursor.advance_off(4);
                     continue;
                 }
 
-                // 1-byte overflow 4x batch: max 4*(269+273)=2168B out, 4*269=1076B lit, 8B el.
+                // 1-byte overflow 4x batch: max 4*(269+273)=2168B out, 4*269=1076B lit.
                 if fast_out_end.offset_from(out_p) < 1640
                     || fast_lit_end.offset_from(lit_p) < 840
-                    || safe_el_end.offset_from(el_p) < 8
+                    || !cursor.can_batch_1b_overflow()
                 {
                     break;
                 }
-                let e8 = read_u64_le_ptr(el_p);
-                let inv_e = !e8;
-                if (inv_e.wrapping_sub(0x0101_0101_0101_0101) & !inv_e & 0x8080_8080_8080_8080) != 0
-                {
-                    break;
-                }
-                let o4 = read_u64_le_ptr(offs_p);
-                for k in 0..4usize {
+                let offs = cursor.load_off4();
+                for (k, &off) in offs.iter().enumerate() {
                     let tok = (t4 >> (k * 8)) & 0xFF;
                     let ll4 = (tok >> 4) as usize;
                     let ml4 = (tok & 0x0F) as usize;
-                    let off = (((o4 >> (k * 16)) & 0xFFFF) as usize) + 1;
-                    let l_ov = usize::from(ll4 == 15);
-                    let ll = ll4 + l_ov * usize::from(*el_p);
-                    el_p = el_p.add(l_ov);
-                    let m_ov = usize::from(ml4 == 15);
-                    let ml = MIN_MATCH + ml4 + m_ov * usize::from(*el_p);
-                    el_p = el_p.add(m_ov);
+                    let ll = ll4 + cursor.next_ll_ov(usize::from(ll4 == 15));
+                    let ml = MIN_MATCH + ml4 + cursor.next_ml_ov(usize::from(ml4 == 15));
                     copy16_neon(out_p, lit_p);
                     if ll > 16 {
                         wildcopy_step32_cold(out_p.add(16), lit_p.add(16), ll - 16);
@@ -1046,7 +1341,7 @@ unsafe fn exec_pvlz_rapid_fast<const CHECK_OFF: bool>(
                     if CHECK_OFF {
                         let cur_out_pos = mp.offset_from(out_base) as usize;
                         if off > cur_out_pos {
-                            return (out_p, lit_p, tok_p.add(k), offs_p.add(k * 2), el_p, false);
+                            return (out_p, lit_p, tok_p.add(k), false);
                         }
                     }
                     let sp = mp.sub(off);
@@ -1069,14 +1364,14 @@ unsafe fn exec_pvlz_rapid_fast<const CHECK_OFF: bool>(
                     out_p = mp.add(ml);
                 }
                 tok_p = tok_p.add(4);
-                offs_p = offs_p.add(8);
+                cursor.advance_off(4);
             }
             if tok_p >= tok_end || out_p >= fast_out_end || lit_p >= fast_lit_end {
                 break;
             }
 
             let tok = *tok_p;
-            let off = usize::from(u16::from_le_bytes(*(offs_p.cast::<[u8; 2]>()))) + 1;
+            let off = cursor.load_off1();
             let ll4 = usize::from(tok >> 4);
             let ml4 = usize::from(tok & 0x0F);
 
@@ -1088,7 +1383,7 @@ unsafe fn exec_pvlz_rapid_fast<const CHECK_OFF: bool>(
                 if CHECK_OFF {
                     let cur_out_pos = mp.offset_from(out_base) as usize;
                     if off > cur_out_pos {
-                        return (out_p, lit_p, tok_p, offs_p, el_p, false);
+                        return (out_p, lit_p, tok_p, false);
                     }
                 }
                 let ml = MIN_MATCH + ml4;
@@ -1109,41 +1404,19 @@ unsafe fn exec_pvlz_rapid_fast<const CHECK_OFF: bool>(
                 lit_p = lit_p.add(ll4);
                 out_p = mp.add(ml);
                 tok_p = tok_p.add(1);
-                offs_p = offs_p.add(2);
+                cursor.advance_off(1);
                 continue;
             }
 
-            if el_p >= safe_el_end {
+            let Some((ll, ml)) = cursor.try_single_ov(ll4, ml4) else {
                 break;
-            }
-            let mut next_el = el_p;
-            let ll = if ll4 < 15 {
-                ll4
-            } else {
-                let b = usize::from(*next_el);
-                if b == 255 {
-                    break;
-                }
-                next_el = next_el.add(1);
-                15 + b
             };
-            let ml = MIN_MATCH
-                + if ml4 < 15 {
-                    ml4
-                } else {
-                    let b = usize::from(*next_el);
-                    if b == 255 {
-                        break;
-                    }
-                    next_el = next_el.add(1);
-                    15 + b
-                };
 
             let mp = out_p.add(ll);
             if CHECK_OFF {
                 let cur_out_pos = mp.offset_from(out_base) as usize;
                 if off > cur_out_pos {
-                    return (out_p, lit_p, tok_p, offs_p, el_p, false);
+                    return (out_p, lit_p, tok_p, false);
                 }
             }
             if ll > 0 {
@@ -1157,11 +1430,10 @@ unsafe fn exec_pvlz_rapid_fast<const CHECK_OFF: bool>(
                 copy_window_match_overlap_cold(out_base, cur_out_pos, off, ml);
             }
             out_p = mp.add(ml);
-            el_p = next_el;
             tok_p = tok_p.add(1);
-            offs_p = offs_p.add(2);
+            cursor.advance_off(1);
         }
-        (out_p, lit_p, tok_p, offs_p, el_p, true)
+        (out_p, lit_p, tok_p, true)
     }
 }
 
@@ -1295,10 +1567,16 @@ pub(crate) fn decode_pvlz_rapid_block(
 
     while i < num_seqs {
         if out_pos < fast_out_limit && lit_rel < fast_lit_limit {
-            let (new_out_p, new_lit_p, new_tok_p, _new_offs_p, new_el_p, ok) = if out_pos >= 65_536
-            {
+            let mut cursor = unsafe {
+                PackedRapidCursor {
+                    offs_p: offs_base.add(i * 2),
+                    el_p: el_base.add(el_pos),
+                    safe_el_end: el_base.add(safe_el_limit),
+                }
+            };
+            let (new_out_p, new_lit_p, new_tok_p, ok) = if out_pos >= 65_536 {
                 unsafe {
-                    exec_pvlz_rapid_fast::<false>(
+                    exec_pvlz_rapid_fast::<false, _>(
                         out_base,
                         out_base.add(out_pos),
                         out_base.add(fast_out_limit),
@@ -1306,15 +1584,13 @@ pub(crate) fn decode_pvlz_rapid_block(
                         lit_base.add(fast_lit_limit),
                         tok_base.add(i),
                         tok_base.add(num_seqs),
-                        offs_base.add(i * 2),
-                        el_base.add(el_pos),
-                        el_base.add(safe_el_limit),
+                        &mut cursor,
                     )
                 }
             } else {
                 let checked_lim = fast_out_limit.min(65_536);
                 unsafe {
-                    exec_pvlz_rapid_fast::<true>(
+                    exec_pvlz_rapid_fast::<true, _>(
                         out_base,
                         out_base.add(out_pos),
                         out_base.add(checked_lim),
@@ -1322,9 +1598,7 @@ pub(crate) fn decode_pvlz_rapid_block(
                         lit_base.add(fast_lit_limit),
                         tok_base.add(i),
                         tok_base.add(num_seqs),
-                        offs_base.add(i * 2),
-                        el_base.add(el_pos),
-                        el_base.add(safe_el_limit),
+                        &mut cursor,
                     )
                 }
             };
@@ -1332,7 +1606,7 @@ pub(crate) fn decode_pvlz_rapid_block(
             out_pos = unsafe { new_out_p.offset_from(out_base) as usize };
             lit_rel = unsafe { new_lit_p.offset_from(lit_base) as usize };
             i = unsafe { new_tok_p.offset_from(tok_base) as usize };
-            el_pos = unsafe { new_el_p.offset_from(el_base) as usize };
+            el_pos = unsafe { cursor.el_p.offset_from(el_base) as usize };
             if i == num_seqs {
                 break;
             }

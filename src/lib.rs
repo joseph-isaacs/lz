@@ -17,6 +17,10 @@
 //! - **4 KiB random-access Relative Lempel-Ziv ([`rlz`])**: [`RlzArchive`] with a shared
 //!   `<= 64 KiB` read-only reference dictionary ([`RlzDict`]) and `O(1)` per-page offset directory
 //!   for independent `4 KiB` page decompression in [`RlzMode::RawPak`] or [`RlzMode::PivcoPh`].
+//! - **Composable zero-copy transforms ([`transform`])**: standalone reversible block pre-filters
+//!   ([`transform::Prefilter`]) and stateless `64 KiB` 6-stream LZ splitting/execution
+//!   ([`transform::split_into`], [`transform::execute`], [`transform::execute_with`]) for custom
+//!   per-stream entropy coding and zero-copy borrowed raw slices.
 //!
 //! # Quick Start
 //!
@@ -72,6 +76,7 @@ mod rapid;
 pub mod rlz;
 mod simd;
 pub mod stage_prof;
+pub mod transform;
 
 pub use column::Column;
 pub use column::ColumnDecoder;
