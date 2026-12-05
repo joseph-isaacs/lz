@@ -15,6 +15,10 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   miri:
     name: Miri (x86_64)
@@ -27,7 +31,7 @@ jobs:
           components: miri, rust-src
 
       - name: Run Miri unit tests
-        run: cargo +nightly miri test -p lz --lib
+        run: cargo +nightly miri test --release -p lz --lib
 
   asan:
     name: ASan + Hegel (${{ matrix.name }})

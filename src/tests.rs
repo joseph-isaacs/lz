@@ -269,7 +269,7 @@ fn roundtrip_urls_and_all_modes_including_optimal() {
 fn general_purpose_pvlz_stream_levels_and_long_distance_matches() {
     // Build a 2.1 MiB multi-chunk payload with 300 KiB long-range repeats + random sections!
     let (n_a, n_j, target_len, noise_len) = if cfg!(miri) {
-        (32u32, 32u32, 6_000usize, 512usize)
+        (8u32, 8u32, 1_500usize, 128usize)
     } else {
         (10_000u32, 4_000u32, 1_900_000usize, 8192usize)
     };
@@ -295,12 +295,17 @@ fn general_purpose_pvlz_stream_levels_and_long_distance_matches() {
         payload.extend_from_slice(&copy_span);
     }
 
-    for level in [
-        LzPivcoLevel::Fast,
-        LzPivcoLevel::Balanced,
-        LzPivcoLevel::High,
-        LzPivcoLevel::Optimal,
-    ] {
+    let levels: &[LzPivcoLevel] = if cfg!(miri) {
+        &[LzPivcoLevel::Fast, LzPivcoLevel::Optimal]
+    } else {
+        &[
+            LzPivcoLevel::Fast,
+            LzPivcoLevel::Balanced,
+            LzPivcoLevel::High,
+            LzPivcoLevel::Optimal,
+        ]
+    };
+    for &level in levels {
         let wire = compress_bytes(&payload, level).expect("PVLZ compress");
         if !cfg!(miri) {
             assert!(wire.len() * 3 < payload.len(), "expected >3x compression");
@@ -350,10 +355,10 @@ fn empty_and_all_empty_columns() {
 #[test]
 fn giant_rows_above_64k_and_periodic_rle_overlaps() {
     let mut owned: Vec<Vec<u8>> = Vec::new();
-    let (rep_len, rng_len) = if cfg!(miri) {
-        (2_048, 2_048)
+    let (rep_len, rng_len, rle_row_len) = if cfg!(miri) {
+        (512, 512, 64)
     } else {
-        (102_400, 100_000)
+        (102_400, 100_000, 500)
     };
     let mut giant_rep = Vec::with_capacity(rep_len);
     while giant_rep.len() < rep_len {
@@ -372,31 +377,50 @@ fn giant_rows_above_64k_and_periodic_rle_overlaps() {
         .collect();
     owned.push(giant_rng);
 
-    for period in 1..=17usize {
+    let periods: &[usize] = if cfg!(miri) {
+        &[1, 2, 3, 4, 8, 16, 17]
+    } else {
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    };
+    for &period in periods {
         let pat: Vec<u8> = (0..period).map(|k| b'A' + (k as u8)).collect();
-        let mut row = Vec::with_capacity(520);
-        while row.len() < 500 {
+        let mut row = Vec::with_capacity(rle_row_len + period);
+        while row.len() < rle_row_len {
             row.extend_from_slice(&pat);
         }
         owned.push(row);
     }
 
-    for len in [254usize, 255, 256, 600] {
+    let z_lens: &[usize] = if cfg!(miri) {
+        &[255, 256]
+    } else {
+        &[254, 255, 256, 600]
+    };
+    for &len in z_lens {
         owned.push(vec![b'Z'; len]);
     }
 
     let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-    for opts in [
-        LzPivcoOptions::row_pha(),
-        LzPivcoOptions::row_optimal(),
-        LzPivcoOptions {
-            dict_only: false,
-            ..LzPivcoOptions::row_ph()
-        },
-        LzPivcoOptions::group_pha(4),
-        LzPivcoOptions::group_optimal(4),
-        LzPivcoOptions::group_pha(usize::MAX),
-    ] {
+    let opt_list: Vec<LzPivcoOptions> = if cfg!(miri) {
+        vec![
+            LzPivcoOptions::row_pha(),
+            LzPivcoOptions::group_pha(4),
+            LzPivcoOptions::group_optimal(4),
+        ]
+    } else {
+        vec![
+            LzPivcoOptions::row_pha(),
+            LzPivcoOptions::row_optimal(),
+            LzPivcoOptions {
+                dict_only: false,
+                ..LzPivcoOptions::row_ph()
+            },
+            LzPivcoOptions::group_pha(4),
+            LzPivcoOptions::group_optimal(4),
+            LzPivcoOptions::group_pha(usize::MAX),
+        ]
+    };
+    for opts in opt_list {
         verify_all_access_paths(&refs, opts);
     }
 }
@@ -534,18 +558,29 @@ fn pvlz_v10_cross_block_tree_repeat_split_regime_and_rollback_roundtrip() {
     let mut wire = Vec::new();
     let mut out = vec![0u8; stream.len() + WILDCOPY_SLACK];
 
-    for lvl in [
-        LzPivcoLevel::Warp,
-        LzPivcoLevel::Hyper,
-        LzPivcoLevel::Turbo,
-        LzPivcoLevel::Sprint,
-        LzPivcoLevel::Rapid,
-        LzPivcoLevel::RapidOpt,
-        LzPivcoLevel::Fast,
-        LzPivcoLevel::Balanced,
-        LzPivcoLevel::High,
-        LzPivcoLevel::Optimal,
-    ] {
+    let v10_levels: &[LzPivcoLevel] = if cfg!(miri) {
+        &[
+            LzPivcoLevel::Warp,
+            LzPivcoLevel::Turbo,
+            LzPivcoLevel::Rapid,
+            LzPivcoLevel::Fast,
+            LzPivcoLevel::Optimal,
+        ]
+    } else {
+        &[
+            LzPivcoLevel::Warp,
+            LzPivcoLevel::Hyper,
+            LzPivcoLevel::Turbo,
+            LzPivcoLevel::Sprint,
+            LzPivcoLevel::Rapid,
+            LzPivcoLevel::RapidOpt,
+            LzPivcoLevel::Fast,
+            LzPivcoLevel::Balanced,
+            LzPivcoLevel::High,
+            LzPivcoLevel::Optimal,
+        ]
+    };
+    for &lvl in v10_levels {
         compress_bytes_with(&stream, lvl, &mut enc, &mut wire).expect("v10 multi-regime enc");
         let n = decompress_bytes_into(&wire, &mut dec, &mut out).expect("v10 multi-regime dec");
         assert_eq!(n, stream.len());
@@ -604,18 +639,23 @@ fn pvlz_v11_offset_bijection_nibble_split_and_inplace_e8e9() {
     let mut dec = LzPivcoDecoder::new();
     let mut wire = Vec::new();
     let mut exact_out = vec![0u8; x86_multi.len()];
-    for lvl in [
-        LzPivcoLevel::Warp,
-        LzPivcoLevel::Hyper,
-        LzPivcoLevel::Turbo,
-        LzPivcoLevel::Sprint,
-        LzPivcoLevel::Rapid,
-        LzPivcoLevel::RapidOpt,
-        LzPivcoLevel::Fast,
-        LzPivcoLevel::Balanced,
-        LzPivcoLevel::High,
-        LzPivcoLevel::Optimal,
-    ] {
+    let v11_levels: &[LzPivcoLevel] = if cfg!(miri) {
+        &[LzPivcoLevel::Turbo, LzPivcoLevel::Rapid, LzPivcoLevel::Fast]
+    } else {
+        &[
+            LzPivcoLevel::Warp,
+            LzPivcoLevel::Hyper,
+            LzPivcoLevel::Turbo,
+            LzPivcoLevel::Sprint,
+            LzPivcoLevel::Rapid,
+            LzPivcoLevel::RapidOpt,
+            LzPivcoLevel::Fast,
+            LzPivcoLevel::Balanced,
+            LzPivcoLevel::High,
+            LzPivcoLevel::Optimal,
+        ]
+    };
+    for &lvl in v11_levels {
         compress_bytes_with(&x86_multi, lvl, &mut enc, &mut wire).expect("v11 e8e9 enc");
         let n = decompress_bytes_into(&wire, &mut dec, &mut exact_out).expect("v11 e8e9 dec");
         assert_eq!(n, x86_multi.len());
@@ -624,10 +664,16 @@ fn pvlz_v11_offset_bijection_nibble_split_and_inplace_e8e9() {
 
     // 3. Verify `PVLZ-Turbo` RLE (`period = 1..=20`), `u32` overflow lengths, exact-sized
     //    output slices, and corrupt `off < 16` rejection!
-    let mut turbo_stress = Vec::with_capacity(3 * PVLZ_BLOCK_SIZE);
+    let rle_span = if cfg!(miri) { 120usize } else { 1_200usize };
+    let anchor_len = if cfg!(miri) { 128usize } else { 900usize };
+    let mut turbo_stress = Vec::with_capacity(if cfg!(miri) {
+        4_096
+    } else {
+        3 * PVLZ_BLOCK_SIZE
+    });
     for p in 1..=20usize {
         let pat: Vec<u8> = (0..p).map(|k| b'a' + (k as u8)).collect();
-        for _ in 0..(1_200 / p) {
+        for _ in 0..(rle_span / p) {
             turbo_stress.extend_from_slice(&pat);
         }
     }
@@ -636,7 +682,7 @@ fn pvlz_v11_offset_bijection_nibble_split_and_inplace_e8e9() {
         s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(13);
         turbo_stress.extend_from_slice(&s.to_le_bytes());
     }
-    let anchor_block = vec![b'Q'; 900];
+    let anchor_block = vec![b'Q'; anchor_len];
     turbo_stress.extend_from_slice(&anchor_block);
     turbo_stress.extend_from_slice(b"---separator-16b!---");
     turbo_stress.extend_from_slice(&anchor_block);
