@@ -759,6 +759,7 @@ impl LzPivcoDict {
 // Multi-Gear Window Matchfinders (L1 Direct, L3 Dual-Hash 1.75M, L9 Chain + DP)
 // ============================================================================
 
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct ShortEntry {
     epoch0: u16,
@@ -767,6 +768,7 @@ struct ShortEntry {
     pos1: u32,
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct LongEntry {
     epoch: u16,
@@ -796,9 +798,20 @@ impl WindowMatcher {
     const CHAIN_HASH_SIZE: usize = 1 << Self::CHAIN_HASH_BITS;
     const CHAIN_RING_MASK: usize = (1 << 17) - 1; // 128 KiB window chain
 
+    fn alloc_zeroed_vec<T: Copy>(len: usize) -> Vec<T> {
+        let mut v = Vec::with_capacity(len);
+        // SAFETY: `T` is a `#[repr(C)]` all-integer POD struct (`ShortEntry` / `LongEntry`)
+        // for which the all-zero bit pattern is a valid value equal to `T::default()`.
+        unsafe {
+            std::ptr::write_bytes(v.as_mut_ptr(), 0, len);
+            v.set_len(len);
+        }
+        v
+    }
+
     fn new() -> Self {
         Self {
-            short_tab: vec![ShortEntry::default(); Self::SHORT_SIZE],
+            short_tab: Vec::new(),
             long_tab: Vec::new(),
             chain_head_ep: Vec::new(),
             chain_head_pos: Vec::new(),
@@ -810,8 +823,11 @@ impl WindowMatcher {
 
     #[inline]
     fn reset_group(&mut self, use_long: bool, use_chain: bool) {
+        if self.short_tab.is_empty() {
+            self.short_tab = Self::alloc_zeroed_vec(Self::SHORT_SIZE);
+        }
         if use_long && self.long_tab.is_empty() {
-            self.long_tab = vec![LongEntry::default(); Self::LONG_SIZE];
+            self.long_tab = Self::alloc_zeroed_vec(Self::LONG_SIZE);
         }
         if use_chain && self.chain_head_ep.is_empty() {
             self.chain_head_ep = vec![0u16; Self::CHAIN_HASH_SIZE];
@@ -970,7 +986,15 @@ impl LzPivcoEncoder {
             ml_u8_buf: Vec::new(),
             group_buf: Vec::new(),
             pair_counts: vec![0u32; PAIR_TAB_SIZE],
-            pair_to_tok: vec![254u8; PAIR_TAB_SIZE],
+            pair_to_tok: {
+                let mut v = Vec::with_capacity(PAIR_TAB_SIZE);
+                // SAFETY: `u8` has no invalid bit patterns; filling with `254` initializes all bytes.
+                unsafe {
+                    std::ptr::write_bytes(v.as_mut_ptr(), 254, PAIR_TAB_SIZE);
+                    v.set_len(PAIR_TAB_SIZE);
+                }
+                v
+            },
             active_pairs: Vec::with_capacity(512),
             off_to_hot: vec![0u8; 32_769],
             opt_dp: Vec::new(),

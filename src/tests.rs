@@ -111,19 +111,24 @@ fn verify_all_access_paths(rows: &[&[u8]], opts: LzPivcoOptions) {
 #[test]
 fn pvlz_v8_filters_t2d_e8e9_transpose_and_litsub_roundtrip() {
     // 1. 16-bit medical image simulation (`T2d` filter `fid = 1`, >128 KiB across 2 blocks + odd tail)
-    let img16_count = if cfg!(miri) { 1_024u32 } else { 139_999u32 };
+    let img16_count = if cfg!(miri) { 256u32 } else { 139_999u32 };
     let mut img16 = Vec::with_capacity((img16_count as usize) * 2 + 1);
     for i in 0..img16_count {
         let val = ((i * 7 + (i / 256) * 300) & 0x0FFF) as u16;
         img16.extend_from_slice(&val.to_le_bytes());
     }
     img16.push(0xAB); // odd byte tail!
-    for lvl in [
-        LzPivcoLevel::Fast,
-        LzPivcoLevel::Balanced,
-        LzPivcoLevel::High,
-        LzPivcoLevel::Optimal,
-    ] {
+    let t2d_levels: &[LzPivcoLevel] = if cfg!(miri) {
+        &[LzPivcoLevel::Fast]
+    } else {
+        &[
+            LzPivcoLevel::Fast,
+            LzPivcoLevel::Balanced,
+            LzPivcoLevel::High,
+            LzPivcoLevel::Optimal,
+        ]
+    };
+    for &lvl in t2d_levels {
         let w = compress_bytes(&img16, lvl).expect("T2d enc");
         if !cfg!(miri) {
             assert!(w.len() * 3 < img16.len(), "T2d should compress >3x");
@@ -132,7 +137,7 @@ fn pvlz_v8_filters_t2d_e8e9_transpose_and_litsub_roundtrip() {
     }
 
     // 2. x86 `E8/E9` call/jmp stream including adversarial `0xE8`/`0xE9` chains & boundary target wraps
-    let x86_target_len = if cfg!(miri) { 2_048 } else { 180_000 };
+    let x86_target_len = if cfg!(miri) { 512 } else { 180_000 };
     let mut x86 = Vec::with_capacity(x86_target_len + 64);
     let mut s = 0x9988_7766_5544_3322u64;
     while x86.len() < x86_target_len {
@@ -151,13 +156,18 @@ fn pvlz_v8_filters_t2d_e8e9_transpose_and_litsub_roundtrip() {
             x86.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5, (s >> 56) as u8, 0x8B, 0x45, 0x08]);
         }
     }
-    for lvl in [LzPivcoLevel::Balanced, LzPivcoLevel::Optimal] {
+    let x86_levels: &[LzPivcoLevel] = if cfg!(miri) {
+        &[LzPivcoLevel::Balanced]
+    } else {
+        &[LzPivcoLevel::Balanced, LzPivcoLevel::Optimal]
+    };
+    for &lvl in x86_levels {
         let w = compress_bytes(&x86, lvl).expect("E8E9 enc");
         assert_eq!(decompress_bytes(&w).expect("E8E9 dec"), x86);
     }
 
     // 3. `28`-byte binary star-catalog records (`TransposeStride(28)`) + Kraken `litsub`
-    let cat_count = if cfg!(miri) { 64u32 } else { 6_000u32 };
+    let cat_count = if cfg!(miri) { 20u32 } else { 6_000u32 };
     let mut cat28 = Vec::with_capacity(28 * (cat_count as usize) + 13);
     for i in 0..cat_count {
         let ra: f64 = 120.5 + f64::from(i) * 0.0001;
@@ -174,7 +184,12 @@ fn pvlz_v8_filters_t2d_e8e9_transpose_and_litsub_roundtrip() {
         cat28.extend_from_slice(&pm_dec.to_le_bytes());
     }
     cat28.extend_from_slice(b"trailing_13b!");
-    for lvl in [LzPivcoLevel::Balanced, LzPivcoLevel::Optimal] {
+    let cat_levels: &[LzPivcoLevel] = if cfg!(miri) {
+        &[LzPivcoLevel::Balanced]
+    } else {
+        &[LzPivcoLevel::Balanced, LzPivcoLevel::Optimal]
+    };
+    for &lvl in cat_levels {
         let w = compress_bytes(&cat28, lvl).expect("cat28 enc");
         if !cfg!(miri) {
             assert!(w.len() * 2 < cat28.len(), "Transpose28 should compress >2x");
@@ -703,28 +718,38 @@ fn pvlz_redteam_regressions_determinism_sentinel_and_bombs() {
         decompress_bytes_into,
     };
 
-    let all_levels = [
-        LzPivcoLevel::Warp,
-        LzPivcoLevel::Hyper,
-        LzPivcoLevel::Turbo,
-        LzPivcoLevel::Sprint,
-        LzPivcoLevel::Rapid,
-        LzPivcoLevel::RapidOpt,
-        LzPivcoLevel::Fast,
-        LzPivcoLevel::Balanced,
-        LzPivcoLevel::High,
-        LzPivcoLevel::Optimal,
-    ];
+    let all_levels: &[LzPivcoLevel] = if cfg!(miri) {
+        &[
+            LzPivcoLevel::Warp,
+            LzPivcoLevel::Turbo,
+            LzPivcoLevel::Rapid,
+            LzPivcoLevel::Fast,
+            LzPivcoLevel::Optimal,
+        ]
+    } else {
+        &[
+            LzPivcoLevel::Warp,
+            LzPivcoLevel::Hyper,
+            LzPivcoLevel::Turbo,
+            LzPivcoLevel::Sprint,
+            LzPivcoLevel::Rapid,
+            LzPivcoLevel::RapidOpt,
+            LzPivcoLevel::Fast,
+            LzPivcoLevel::Balanced,
+            LzPivcoLevel::High,
+            LzPivcoLevel::Optimal,
+        ]
+    };
 
     // 1. All-zeros must compress > 100x on EVERY level (including Warp/Hyper/Sprint/Rapid/RapidOpt)
     //    and `decompress_bytes_into` must NEVER overwrite sentinel bytes past `raw_len`.
-    let zeros_len = if cfg!(miri) { 4 * 1024 } else { 512 * 1024 };
+    let zeros_len = if cfg!(miri) { 1024 } else { 512 * 1024 };
     let zeros = vec![0u8; zeros_len];
     let mut enc = LzPivcoEncoder::new();
     let mut dec = LzPivcoDecoder::new();
     let mut wire = Vec::new();
     let mut sentinel_buf = vec![0xA5u8; zeros.len() + 64];
-    for lvl in all_levels {
+    for &lvl in all_levels {
         compress_bytes_with(&zeros, lvl, &mut enc, &mut wire).expect("zeros enc");
         if !cfg!(miri) {
             assert!(
@@ -744,7 +769,7 @@ fn pvlz_redteam_regressions_determinism_sentinel_and_bombs() {
     }
 
     // 2. Periodic `abab` on `Optimal` must compress > 100x (fixes `skip_until` -2 bug).
-    let abab_pairs = if cfg!(miri) { 1024 } else { 128 * 1024 };
+    let abab_pairs = if cfg!(miri) { 256 } else { 128 * 1024 };
     let mut abab = Vec::with_capacity(abab_pairs * 2);
     for _ in 0..abab_pairs {
         abab.extend_from_slice(b"ab");
@@ -762,7 +787,7 @@ fn pvlz_redteam_regressions_determinism_sentinel_and_bombs() {
 
     // 3. 16 KiB random header + 240 KiB prose must NOT bail out entire block as raw.
     let (hdr_bytes, mixed_total) = if cfg!(miri) {
-        (512, 4 * 1024)
+        (256, 1024)
     } else {
         (16 * 1024, 256 * 1024)
     };
@@ -778,11 +803,16 @@ fn pvlz_redteam_regressions_determinism_sentinel_and_bombs() {
         let take = prose.len().min(mixed_total - mixed.len());
         mixed.extend_from_slice(&prose[..take]);
     }
-    for lvl in [
-        LzPivcoLevel::Hyper,
-        LzPivcoLevel::Turbo,
-        LzPivcoLevel::Sprint,
-    ] {
+    let mixed_levels: &[LzPivcoLevel] = if cfg!(miri) {
+        &[LzPivcoLevel::Hyper, LzPivcoLevel::Turbo]
+    } else {
+        &[
+            LzPivcoLevel::Hyper,
+            LzPivcoLevel::Turbo,
+            LzPivcoLevel::Sprint,
+        ]
+    };
+    for &lvl in mixed_levels {
         compress_bytes_with(&mixed, lvl, &mut enc, &mut wire).expect("mixed enc");
         if !cfg!(miri) {
             assert!(

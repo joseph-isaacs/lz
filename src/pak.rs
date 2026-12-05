@@ -571,7 +571,6 @@ pub(crate) fn exec_pvlz_pak_block<const MIN_M: usize, const MIN_O: usize>(
     let out_block_end = out_start + block_raw_len;
     let seq_base = seqs_bytes.as_ptr();
     let lit_base = lits_padded.as_ptr();
-    let out_base = out.as_mut_ptr();
     let el_base = extra_len.as_ptr();
     let el_end = unsafe { el_base.add(extra_len.len()) };
 
@@ -587,6 +586,9 @@ pub(crate) fn exec_pvlz_pak_block<const MIN_M: usize, const MIN_O: usize>(
 
     while i < sc {
         if out_pos + 515 <= out_end_pad && lit_rel + 255 <= lit_end_pad {
+            // Re-derive `out_base` after any scalar `&mut [u8]` slice ops to preserve
+            // Stacked Borrows provenance.
+            let out_base = out.as_mut_ptr();
             let (new_out_p, new_lit_p, new_seq_p, new_el_p, ok) = if out_pos >= max_off {
                 unsafe {
                     exec_pvlz_pak_fast::<false, MIN_M, MIN_O>(
@@ -670,7 +672,7 @@ pub(crate) fn exec_pvlz_pak_block<const MIN_M: usize, const MIN_O: usize>(
         if ll > 0 {
             if m_pos + 32 <= out_block_end && lit_rel + ll + 32 <= lits_padded.len() {
                 unsafe {
-                    wildcopy_step32(out_base.add(out_pos), lit_base.add(lit_rel), ll);
+                    wildcopy_step32(out.as_mut_ptr().add(out_pos), lit_base.add(lit_rel), ll);
                 }
             } else {
                 out[out_pos..m_pos].copy_from_slice(&lits_padded[lit_rel..lit_rel + ll]);
@@ -678,6 +680,7 @@ pub(crate) fn exec_pvlz_pak_block<const MIN_M: usize, const MIN_O: usize>(
             lit_rel += ll;
         }
         if (MIN_O >= 32 || off >= 32) && next_out + 32 <= out_block_end {
+            let out_base = out.as_mut_ptr();
             unsafe {
                 wildcopy_step32(out_base.add(m_pos), out_base.add(m_pos - off), ml);
             }
