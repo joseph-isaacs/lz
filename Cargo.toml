@@ -1,0 +1,42 @@
+[package]
+name = "lz"
+version = "0.1.0-unstable.1"
+description = "High-performance LZ77, PVLZ, columnar LZ, and 4 KiB random-access RLZ compression backed by PIVCO-Huffman"
+license = "Apache-2.0"
+repository = "https://github.com/joseph-isaacs/lz"
+readme = "README.md"
+keywords = ["compression", "lz77", "pivco", "rlz", "simd"]
+categories = ["compression"]
+edition = "2024"
+rust-version = "1.91"
+
+[features]
+default = []
+stage-prof = []
+
+[dependencies]
+pivco = { version = "0.1.0-unstable.1", features = ["std"] }
+
+[lints.rust]
+warnings = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+missing_errors_doc = "allow"
+needless_range_loop = "allow"
+too_many_lines = "allow"
+if_then_some_else_none = "deny"
+mem_forget = "deny"
+or_fun_call = "deny"
+panic = "deny"
+same_name_method = "deny"
+self_named_module_files = "deny"
+tests_outside_test_module = "deny"
+unwrap_used = "deny"
+use_debug = "deny"
