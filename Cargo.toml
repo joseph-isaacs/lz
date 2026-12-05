@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "lz-bench"]
+default-members = [".", "lz-bench"]
+
 [package]
 name = "lz"
 version = "0.1.0-unstable.1"
@@ -9,6 +13,11 @@ keywords = ["compression", "lz77", "pivco", "rlz", "simd"]
 categories = ["compression"]
 edition = "2024"
 rust-version = "1.91"
+exclude = [
+    "lz-bench/*",
+    "release-plz.toml",
+    ".github/*",
+]
 
 [features]
 default = []
@@ -16,6 +25,9 @@ stage-prof = []
 
 [dependencies]
 pivco = { version = "0.1.0-unstable.1", features = ["std"] }
+
+[dev-dependencies]
+hegeltest = "0.54.3"
 
 [lints.rust]
 warnings = "deny"

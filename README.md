@@ -71,6 +71,24 @@ assert_eq!(page0, &input[..PAGE_SIZE.min(input.len())]);
 - `src/stage_prof.rs` — Optional per-stage nanosecond counters (`--features stage-prof`).
 - `src/transform.rs` — Composable zero-copy LZ77 stream-splitting (`split_into`, `execute`, `execute_with`) and reversible block pre-filters (`Prefilter`).
 
+## Benchmarks
+
+The unpublished `lz-bench` workspace member provides 4 reproducible benchmark suites. By default each suite runs on 6 built-in deterministic corpora (`ndjson_events`, `apache_logs`, `prose_text`, `code_tokens`, `binary_bf16`, `random_noise`); pass `--dir <path>` (or set `LZ_BENCH_DIR`) to benchmark external corpora such as Silesia or Canterbury:
+
+```bash
+# Suite 1: Pure LZ transform (lz::transform) vs LZ4 & ZXC + zero-copy execute_with overhead
+cargo run --release -p lz-bench --bin transform_vs_lz
+
+# Suite 2: Pluggable Stage-3 entropy matrix on identical LzStreams (raw, pivco-ph, pivco-pha, hybrid-zero-copy, zstd-3)
+cargo run --release -p lz-bench --bin inner_matrix
+
+# Suite 3: End-to-end 3D Pareto frontier across all 10 PVLZ levels vs Zstd (1,3,6,9,15) & LZ4
+cargo run --release -p lz-bench --bin pareto_3d
+
+# Suite 4: 4 KiB random-access decode (lz::rlz + lz::column) vs 4 KiB-blocked LZ4 & Zstd (with/without 64 KiB dict)
+cargo run --release -p lz-bench --bin random_access_4k
+```
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
