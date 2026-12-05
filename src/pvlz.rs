@@ -1749,12 +1749,8 @@ pub(crate) fn decode_pvlz_block(
         );
         let fid = bwire[5];
         let mut filt_rep = [1usize, 4, 8, 16];
-        for slot in &mut *dec.pvlz_iso_trees {
-            *slot = None;
-        }
-        for slot in &mut *dec.pvlz_iso_nib_trees {
-            *slot = None;
-        }
+        dec.pvlz_iso_trees.fill_with(|| None);
+        dec.pvlz_iso_nib_trees.fill_with(|| None);
 
         // Zero-scratch, zero-`memcpy` fast path for `fid == 2` (`E8/E9` x86 CALL/JMP): decode
         // self-contained inner block straight into `&mut out[out_start..]` and unfilter in place!
