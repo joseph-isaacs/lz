@@ -933,7 +933,7 @@ pub(crate) fn find_pvlz_sprint_seqs<const ENTROPY: bool, S: RapidSeqSink>(
             prev_match_cost = cur_cost;
         }
         if best_len >= fast_fwd_len && best_off > 0 {
-            skip_until = (i + best_len).saturating_sub(2);
+            skip_until = skip_until.max(i + best_len);
         }
     }
 

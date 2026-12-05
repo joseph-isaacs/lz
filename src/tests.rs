@@ -869,3 +869,92 @@ fn pvlz_redteam_regressions_determinism_sentinel_and_bombs() {
     let mut tiny_out = [0u8; 100];
     assert!(decompress_bytes_into(&rapid_bomb, &mut dec, &mut tiny_out).is_err());
 }
+
+#[test]
+fn pvlz_ultra_checksum_and_hardening() {
+    use crate::LzPivcoEncoder;
+    use crate::compress_bytes_with;
+    use crate::compress_bytes_with_checksum;
+    use crate::decompress_bytes_into;
+
+    let mut enc = LzPivcoEncoder::new();
+    let mut dec = LzPivcoDecoder::new();
+    let mut wire = Vec::new();
+
+    // 1. Ultra roundtrip across empty, tiny (< 64B), repetitive, and multi-block (262_145/262_146)
+    // boundaries that previously triggered bt_limit underflow or < 64B fast-loop edge cases.
+    let mut samples: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        b"a".to_vec(),
+        b"short ultra payload under 64 bytes with repeat repeat repeat".to_vec(),
+        b"{\"ts\":1700000000,\"msg\":\"hello world repeated phrase\"}\n".repeat(if cfg!(miri) {
+            8
+        } else {
+            600
+        }),
+    ];
+    if !cfg!(miri) {
+        let mut blk262_145 = vec![b'A'; 262_145];
+        for (i, b) in blk262_145.iter_mut().enumerate().step_by(31) {
+            *b = (i as u8).wrapping_mul(17);
+        }
+        samples.push(blk262_145);
+        let mut blk262_146 = vec![b'B'; 262_146];
+        for (i, b) in blk262_146.iter_mut().enumerate().step_by(29) {
+            *b = (i as u8).wrapping_mul(23);
+        }
+        samples.push(blk262_146);
+    }
+
+    for sample in &samples {
+        compress_bytes_with_checksum(sample, LzPivcoLevel::Ultra, &mut enc, &mut wire)
+            .expect("ultra checksum encode");
+        let mut out = vec![0xA5u8; sample.len()];
+        let n = decompress_bytes_into(&wire, &mut dec, &mut out).expect("ultra checksum decode");
+        assert_eq!(n, sample.len());
+        assert_eq!(&out, sample);
+
+        // Corrupting the checksum trailer must fail.
+        let mut bad_cksum = wire.clone();
+        if let Some(last) = bad_cksum.last_mut() {
+            *last ^= 0x01;
+        }
+        assert!(decompress_bytes(&bad_cksum).is_err());
+
+        // Setting unknown flag bits or non-zero reserved header bytes must fail.
+        let mut bad_flags = wire.clone();
+        bad_flags[5] |= 0x80;
+        assert!(decompress_bytes(&bad_flags).is_err());
+        let mut bad_reserved = wire.clone();
+        bad_reserved[6] = 1;
+        assert!(decompress_bytes(&bad_reserved).is_err());
+    }
+
+    // 2. Empty frame with trailing garbage bytes must fail.
+    let mut empty_wire = compress_bytes(&[], LzPivcoLevel::Fast).expect("empty encode");
+    empty_wire.push(0x00);
+    assert!(decompress_bytes(&empty_wire).is_err());
+
+    // 3. Optimal incompressible screen must NOT false-positive on duplicate 64 KiB random halves.
+    if !cfg!(miri) {
+        let mut half = vec![0u8; 65_536];
+        let mut x = 0x1234_5678_9ABC_DEF0u64;
+        for b in &mut half {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
+        }
+        let mut dup = Vec::with_capacity(131_072);
+        dup.extend_from_slice(&half);
+        dup.extend_from_slice(&half);
+        compress_bytes_with(&dup, LzPivcoLevel::Optimal, &mut enc, &mut wire)
+            .expect("dup optimal encode");
+        assert!(
+            wire.len() < 75_000,
+            "Optimal should compress duplicate 64 KiB random halves (~65 KiB), got {} bytes",
+            wire.len()
+        );
+        assert_eq!(decompress_bytes(&wire).expect("dup decode"), dup);
+    }
+}
