@@ -27,7 +27,7 @@ const MAX_REP_NEAR_OFFSET: usize = 254 * 256; // 65,024 ((offset - 1) >> 8 in 0.
 const REP0_HI: u8 = 254;
 const FAR_HI: u8 = 255;
 const MAX_OFFSET: usize = (1 << 20) - 1; // 1 MiB sliding window for Fast
-const MAX_FRAME_LEN: usize = (u32::MAX as usize) / 2;
+const MAX_FRAME_LEN: usize = ((u32::MAX as usize) / 2) - 64;
 
 const TURBO_HASH_BITS: usize = 13; // 8,192 × u32 = 32 KiB (leaves 96 KiB L1D for src+lits!)
 const TURBO_HASH_SIZE: usize = 1 << TURBO_HASH_BITS;
@@ -1512,7 +1512,7 @@ fn execute_hyper_spl<const OFF8: bool>(
                             if ll > lits_n - cur_lit || ll > block_end - cur_out {
                                 return Err("lzpc hyper lit OOB");
                             }
-                            if lits_n - cur_lit >= ll + 16 && block_end - cur_out >= ll + 16 {
+                            if lits_n - cur_lit >= ll + 32 && block_end - cur_out >= ll + 32 {
                                 wildcopy_16(dst_p, lit_p, ll);
                             } else {
                                 core::ptr::copy_nonoverlapping(lit_p, dst_p, ll);
@@ -2785,6 +2785,13 @@ mod tests {
 
         let bad = [b'L', b'Z', b'P', b'D', 100, 0, 0, 0, 0, 0, 0, 0, 1, 0x00, 50, 0, 0, 0];
         assert!(dec.decompress_into(&bad, &mut dbuf).is_err());
+        assert_eq!(dbuf.len(), 0);
+
+        let bad_hyper = [
+            b'L', b'Z', b'P', b'D', 64, 0, 0, 0, 0, 0, 0, 0, 1, 0x06, 0x00, 64, 0, 0, 0, 1, 0, 0,
+            0, 10, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert!(dec.decompress_into(&bad_hyper, &mut dbuf).is_err());
         assert_eq!(dbuf.len(), 0);
     }
 }
