@@ -883,16 +883,14 @@ fn pvlz_ultra_checksum_and_hardening() {
 
     // 1. Ultra roundtrip across empty, tiny (< 64B), repetitive, and multi-block (262_145/262_146)
     // boundaries that previously triggered bt_limit underflow or < 64B fast-loop edge cases.
-    let mut samples: Vec<Vec<u8>> = vec![
-        Vec::new(),
-        b"a".to_vec(),
-        b"short ultra payload under 64 bytes with repeat repeat repeat".to_vec(),
-        b"{\"ts\":1700000000,\"msg\":\"hello world repeated phrase\"}\n".repeat(if cfg!(miri) {
-            8
-        } else {
-            600
-        }),
-    ];
+    let mut samples: Vec<Vec<u8>> =
+        vec![
+            Vec::new(),
+            b"a".to_vec(),
+            b"short ultra payload under 64 bytes with repeat repeat repeat".to_vec(),
+            b"{\"ts\":1700000000,\"msg\":\"hello world repeated phrase\"}\n"
+                .repeat(if cfg!(miri) { 8 } else { 600 }),
+        ];
     if !cfg!(miri) {
         let mut blk262_145 = vec![b'A'; 262_145];
         for (i, b) in blk262_145.iter_mut().enumerate().step_by(31) {

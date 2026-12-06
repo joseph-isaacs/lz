@@ -103,8 +103,8 @@ pub(crate) fn pvlz_content_checksum(data: &[u8]) -> u64 {
     let mut acc1 = P2;
     let mut acc2 = P3;
     let mut acc3 = P4;
-    let mut chunks = data.chunks_exact(32);
-    for ch in &mut chunks {
+    let (chunks, rem32) = data.as_chunks::<32>();
+    for ch in chunks {
         let w0 = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
         let w1 = u64::from_le_bytes([ch[8], ch[9], ch[10], ch[11], ch[12], ch[13], ch[14], ch[15]]);
         let w2 = u64::from_le_bytes([
@@ -135,13 +135,13 @@ pub(crate) fn pvlz_content_checksum(data: &[u8]) -> u64 {
         .wrapping_add(acc1.rotate_left(7))
         .wrapping_add(acc2.rotate_left(12))
         .wrapping_add(acc3.rotate_left(18));
-    let mut tail = chunks.remainder().chunks_exact(8);
-    for ch in &mut tail {
+    let (tail, rem8) = rem32.as_chunks::<8>();
+    for ch in tail {
         let word = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
         hash ^= word.wrapping_mul(P2).rotate_left(31).wrapping_mul(P1);
         hash = hash.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
     }
-    for &byte in tail.remainder() {
+    for &byte in rem8 {
         hash ^= u64::from(byte).wrapping_mul(P3);
         hash = hash.rotate_left(11).wrapping_mul(P1);
     }
@@ -1838,12 +1838,9 @@ pub fn decompress_bytes_into(
         let mut out_pos = 0usize;
         for b_idx in 0..num_blocks {
             let t = 20 + b_idx * 4;
-            let b_len = u32::from_le_bytes([
-                payload[t],
-                payload[t + 1],
-                payload[t + 2],
-                payload[t + 3],
-            ]) as usize;
+            let b_len =
+                u32::from_le_bytes([payload[t], payload[t + 1], payload[t + 2], payload[t + 3]])
+                    as usize;
             lz_ensure!(
                 w_cursor + b_len <= payload.len(),
                 "Truncated PVLZ block {b_idx}"

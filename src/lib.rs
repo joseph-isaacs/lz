@@ -71,6 +71,7 @@ pub mod column;
 pub mod error;
 mod matchfinder;
 mod pak;
+pub mod plz;
 mod prefilter;
 mod pvlz;
 mod rapid;

@@ -502,3 +502,152 @@ fn transform_crosses_64k_unchecked_offset_boundary() {
         }
     }
 }
+
+#[test]
+fn prop_plz_roundtrip_all_engines() {
+    use lz::plz;
+
+    Hegel::new(|tc: TestCase| {
+        let input = draw_diverse_bytes(&tc, 24_000);
+        let which = tc.draw(gs::integers::<u8>().min_value(0).max_value(7));
+        match which {
+            0 => {
+                let wire = plz::compress(&input, plz::PlzMode::Fast);
+                assert_eq!(plz::decompress(&wire).expect("PLZ1 Fast decode"), input);
+            }
+            1 => {
+                let wire = plz::compress(&input, plz::PlzMode::FastSeekable);
+                assert_eq!(
+                    plz::decompress(&wire).expect("PLZ1 FastSeekable decode"),
+                    input
+                );
+            }
+            2 => {
+                let wire = plz::compress(&input, plz::PlzMode::random_access_16k());
+                let reader = plz::open_random_access(&wire).expect("PLZ1 open RA");
+                assert_eq!(reader.decompress_all().expect("RA decode_all"), input);
+                if reader.num_blocks() > 0 {
+                    let b = tc.draw(
+                        gs::integers::<usize>()
+                            .min_value(0)
+                            .max_value(reader.num_blocks() - 1),
+                    );
+                    let start = b * reader.block_size();
+                    let end = (start + reader.block_size()).min(input.len());
+                    assert_eq!(
+                        reader.decompress_block(b).expect("RA decode_block"),
+                        &input[start..end]
+                    );
+                }
+            }
+            3 => {
+                let wire = plz::kraken::compress(&input, plz::kraken::KrakenOptions::turbo());
+                assert_eq!(
+                    plz::kraken::decompress(&wire).expect("kraken turbo decode"),
+                    input
+                );
+            }
+            4 => {
+                let wire = plz::kraken::compress(&input, plz::kraken::KrakenOptions::dense());
+                assert_eq!(
+                    plz::kraken::decompress(&wire).expect("kraken dense decode"),
+                    input
+                );
+            }
+            5 => {
+                let wire = plz::striped::compress(&input, plz::striped::StripedOptions::lanes8());
+                assert_eq!(
+                    plz::striped::decompress(&wire).expect("striped_8 decode"),
+                    input
+                );
+            }
+            6 => {
+                let wire = plz::warpwave::compress(&input, plz::warpwave::WarpWaveOptions::simd8());
+                let reader =
+                    plz::warpwave::WarpWaveReader::from_bytes(&wire).expect("warpwave parse");
+                assert_eq!(reader.decompress_all().expect("warpwave decode_all"), input);
+                if reader.num_blocks() > 0 {
+                    let b = tc.draw(
+                        gs::integers::<usize>()
+                            .min_value(0)
+                            .max_value(reader.num_blocks() - 1),
+                    );
+                    let start = b * reader.block_size();
+                    let end = (start + reader.block_size()).min(input.len());
+                    assert_eq!(
+                        reader.decompress_block(b).expect("warpwave decode_block"),
+                        &input[start..end]
+                    );
+                }
+            }
+            _ => {
+                if let Some(wire) = plz::small_huff::encode(&input) {
+                    let mut out = Vec::new();
+                    let n = plz::small_huff::decode_into(&wire, &mut out, 16)
+                        .expect("small_huff decode");
+                    assert_eq!(n, input.len());
+                    assert_eq!(&out[..n], input.as_slice());
+                }
+            }
+        }
+    })
+    .settings(hegel_settings())
+    .run();
+}
+
+#[test]
+fn prop_plz_malformed_inputs_never_panic() {
+    use lz::plz;
+
+    let seed_data = b"The quick brown fox jumps over the lazy dog. 0123456789\n".repeat(32);
+    let seeds = [
+        plz::compress(&seed_data, plz::PlzMode::Fast),
+        plz::compress(&seed_data, plz::PlzMode::random_access_16k()),
+        plz::kraken::compress(&seed_data, plz::kraken::KrakenOptions::turbo()),
+        plz::superblock::compress(&seed_data, plz::superblock::SuperblockOptions::default()),
+        plz::warpwave::compress(&seed_data, plz::warpwave::WarpWaveOptions::simd8()),
+        plz::striped::compress(&seed_data, plz::striped::StripedOptions::lanes8()),
+    ];
+
+    Hegel::new(|tc: TestCase| {
+        let mut wire = if tc.draw(gs::booleans()) {
+            let idx = tc.draw(
+                gs::integers::<usize>()
+                    .min_value(0)
+                    .max_value(seeds.len() - 1),
+            );
+            let mut v = seeds[idx].clone();
+            let flips = tc.draw(gs::integers::<usize>().min_value(1).max_value(8));
+            for _ in 0..flips {
+                if !v.is_empty() {
+                    let pos = tc.draw(gs::integers::<usize>().min_value(0).max_value(v.len() - 1));
+                    v[pos] ^= tc.draw(gs::integers::<u8>().min_value(1).max_value(255));
+                }
+            }
+            if tc.draw(gs::booleans()) && !v.is_empty() {
+                let cut = tc.draw(gs::integers::<usize>().min_value(0).max_value(v.len()));
+                v.truncate(cut);
+            }
+            v
+        } else {
+            tc.draw(gs::binary().max_size(512))
+        };
+
+        let _ = plz::decompress(&wire);
+        let _ = plz::kraken::decompress(&wire);
+        if let Ok(r) = plz::superblock::SuperblockReader::from_bytes(&wire) {
+            let _ = r.decompress_all();
+            let _ = r.decompress_block(0);
+        }
+        if let Ok(r) = plz::warpwave::WarpWaveReader::from_bytes(&wire) {
+            let _ = r.decompress_all();
+            let _ = r.decompress_block(0);
+        }
+        let _ = plz::striped::decompress(&wire);
+        let mut out = Vec::new();
+        let _ = plz::small_huff::decode_into(&wire, &mut out, 16);
+        wire.clear();
+    })
+    .settings(hegel_settings())
+    .run();
+}
