@@ -35,6 +35,16 @@ High-performance `LZ77` / `PVLZ` / columnar `LZ` / 4 KiB random-access `RLZ` com
 | `RlzMode::RawPak` | `RLZP` | `1.86x` | `327` | `7,809` | `542 ns/pg (7.55 GB/s)` |
 | `RlzMode::PivcoPh` | `RLZH` | `2.33x` | `286` | `3,843` | `1,021 ns/pg (4.01 GB/s)` |
 
+## Experimental: Flat `LZ` (`lz::flat`)
+
+A research prototype for decoding **one** stream on many cores. It has no repeat offsets,
+fixed-width `(ll4, ml4)` control bytes with per-segment prefix sums, and a bounded *reference
+height*: the encoder rewrites matches (encode-time chain flattening) so that the decoder needs only
+`max_height + 1` parallel rounds over all segments. Matches still reach back across the whole
+stream (`16 MiB` window). `lz::flat::compress` uses a simple built-in parser;
+`lz::flat::compress_sequences` flattens any external parse. The format is not stable; see the
+module docs and `cargo run --release -p lz-bench --bin flat_bench` for measurements.
+
 ## Quick Start
 
 ```rust
@@ -60,6 +70,7 @@ assert_eq!(page0, &input[..PAGE_SIZE.min(input.len())]);
 
 - `src/lib.rs` — Public API re-exports and crate documentation.
 - `src/error.rs` — Standalone `Error` / `Result` types with `From<pivco::Error>`.
+- `src/flat.rs` — Experimental flat `LZ`: no repeat offsets, bounded reference height, segment-parallel decode of one stream.
 - `src/pvlz.rs` — Top-level `PVLZ` byte stream encode/decode, entropy substreams, `ColLZ-Batch16` (`mode = 12`), and `V7` execution.
 - `src/matchfinder.rs` — Continuous-window matchfinders (`Fast`, `Balanced`, `High`, `Optimal`), optimal DP, and sequence sinks.
 - `src/pak.rs` — Zero-entropy NEON PAK-LZ77 modes (`Warp`, `Hyper`, `Turbo` — `mode = 8 / 13`).
@@ -73,7 +84,7 @@ assert_eq!(page0, &input[..PAGE_SIZE.min(input.len())]);
 
 ## Benchmarks
 
-The unpublished `lz-bench` workspace member provides 4 reproducible benchmark suites. By default each suite runs on 6 built-in deterministic corpora (`ndjson_events`, `apache_logs`, `prose_text`, `code_tokens`, `binary_bf16`, `random_noise`); pass `--dir <path>` (or set `LZ_BENCH_DIR`) to benchmark external corpora such as Silesia or Canterbury:
+The unpublished `lz-bench` workspace member provides 5 reproducible benchmark suites. By default each suite runs on 6 built-in deterministic corpora (`ndjson_events`, `apache_logs`, `prose_text`, `code_tokens`, `binary_bf16`, `random_noise`); pass `--dir <path>` (or set `LZ_BENCH_DIR`) to benchmark external corpora such as Silesia or Canterbury:
 
 ```bash
 # Suite 1: Pure LZ transform (lz::transform) vs LZ4 & ZXC + zero-copy execute_with overhead
@@ -87,6 +98,9 @@ cargo run --release -p lz-bench --bin pareto_3d
 
 # Suite 4: 4 KiB random-access decode (lz::rlz + lz::column) vs 4 KiB-blocked LZ4 & Zstd (with/without 64 KiB dict)
 cargo run --release -p lz-bench --bin random_access_4k
+
+# Suite 5: Flat LZ (lz::flat) vs PVLZ Balanced/High, Zstd and ZXC, incl. multi-threaded decode of one stream
+cargo run --release -p lz-bench --bin flat_bench -- --dir /path/to/silesia --threads 4
 ```
 
 ## License

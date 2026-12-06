@@ -20,7 +20,7 @@ enum Codec {
 }
 
 impl Codec {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::Pvlz(Level::Warp),
         Self::Pvlz(Level::Hyper),
         Self::Pvlz(Level::Turbo),

@@ -185,6 +185,7 @@ dependencies = [
  "lz4_flex",
  "pivco",
  "zstd",
+ "zstd-sys",
  "zxc-compress",
 ]
 

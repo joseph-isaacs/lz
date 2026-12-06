@@ -384,3 +384,64 @@ pub fn geomean(values: &[f64]) -> f64 {
         (sum_ln / (n as f64)).exp()
     }
 }
+
+/// Runs zstd's own parser at `level` and returns its sequences (repeat offsets resolved to plain
+/// distances) for re-encoding with [`lz::flat::compress_sequences`].
+///
+/// Uses `ZSTD_generateSequences`, which zstd documents as a debugging API; returns `None` if it
+/// fails.
+#[must_use]
+pub fn zstd_sequences(data: &[u8], level: i32) -> Option<Vec<lz::flat::Sequence>> {
+    use zstd_sys::{
+        ZSTD_CCtx_setParameter, ZSTD_Sequence, ZSTD_cParameter, ZSTD_createCCtx, ZSTD_freeCCtx,
+        ZSTD_generateSequences, ZSTD_isError, ZSTD_sequenceBound,
+    };
+    if data.is_empty() {
+        return Some(Vec::new());
+    }
+    // SAFETY: plain FFI calls on a context we own; buffers are sized per zstd's documented bound.
+    unsafe {
+        let cctx = ZSTD_createCCtx();
+        if cctx.is_null() {
+            return None;
+        }
+        ZSTD_CCtx_setParameter(cctx, ZSTD_cParameter::ZSTD_c_compressionLevel, level);
+        let cap = ZSTD_sequenceBound(data.len());
+        let mut raw = vec![
+            ZSTD_Sequence {
+                offset: 0,
+                litLength: 0,
+                matchLength: 0,
+                rep: 0,
+            };
+            cap
+        ];
+        let n = ZSTD_generateSequences(
+            cctx,
+            raw.as_mut_ptr(),
+            cap,
+            data.as_ptr().cast(),
+            data.len(),
+        );
+        ZSTD_freeCCtx(cctx);
+        if ZSTD_isError(n) != 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(n);
+        let mut carry = 0u32;
+        for s in &raw[..n] {
+            if s.matchLength == 0 {
+                // Block delimiter: its literals belong to the next sequence (or the tail).
+                carry += s.litLength;
+                continue;
+            }
+            out.push(lz::flat::Sequence {
+                lit_len: s.litLength + carry,
+                match_len: s.matchLength,
+                dist: s.offset,
+            });
+            carry = 0;
+        }
+        Some(out)
+    }
+}
