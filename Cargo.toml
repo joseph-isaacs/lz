@@ -1,0 +1,17 @@
+[package]
+name = "pivco-lz"
+version = "0.1.0"
+edition = "2024"
+description = "Research prototypes combining PIVCO wavelet-tree entropy coding with LZ77 and depth-1 dictionary compression"
+
+[dependencies]
+pivco = { path = "../../../spiraldb/pivco", features = ["std"] }
+
+[dev-dependencies]
+zstd-safe = "8.4.0"
+zxc-compress = "1.0.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

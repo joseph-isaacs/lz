@@ -1,0 +1,846 @@
+//! Striped Multi-Lane LZ (`N = 8 / 16 / 32` lanes) with **Epoch-Wavefront Shared History**
+//! and a **single shared PIVCO entropy backend**.
+//!
+//! Designed for both:
+//! - **CPU ILP / SIMD**: `N` independent LZ decode cursors interleaved in lockstep, hiding
+//!   L1/L2 load-to-store forwarding stalls.
+//! - **GPU / CUDA Warp Parallelism (Vortex)**: `N = 32` lanes map 1-to-1 to a 32-thread CUDA warp.
+//!
+//! ### How Epoch-Wavefront Shared History Solves the Small-Window Ratio Loss
+//! Naively slicing a 64 KiB block into 32 × 2 KiB independent lanes destroys compression ratio
+//! because each lane only sees a 2 KiB window.
+//!
+//! Instead, we divide the stream into **Epochs** (e.g., 16 KiB or 32 KiB) and split each epoch
+//! across `N` lanes:
+//! - During epoch `e`, lane `k` may match against:
+//!   1. Its **own already-emitted bytes** in epoch `e` (`lane_start..pos`), OR
+//!   2. **Any byte from prior completed epochs** (`min_win..epoch_start`) — which is 100%
+//!      **read-only** during epoch `e`!
+//! - It NEVER references another lane's in-flight bytes (`epoch_start..lane_start`).
+//! - Result: **zero data race**, **zero address translation** (standard `dst[pos - offset]`),
+//!   1 single barrier (`__syncwarp()`) per epoch, and a full **64 KiB shared history window**!
+//!
+//! All `N` lanes share **one** PIVCO entropy backend (`cmds`, `lits`, `off_hi`) so there is
+//! zero per-lane tree/header bloat.
+
+use pivco::{ByteDecoder, ByteOptions};
+
+use crate::simd_copy::{copy_match_simd, wildcopy_16};
+
+const MIN_MATCH: usize = 4;
+const MAX_WIN: usize = 65_535;
+const HASH_BITS: usize = 15;
+const HASH_SIZE: usize = 1 << HASH_BITS;
+const INIT_REPS: [u16; 3] = [1, 4, 8];
+
+#[derive(Clone, Copy, Debug)]
+pub struct StripedOptions {
+    /// Number of parallel striped lanes (typically 8, 16, or 32).
+    pub lanes: usize,
+    /// Bytes per wavefront epoch (e.g., 16 KiB or 32 KiB).
+    pub epoch_size: usize,
+    /// Bytes per PIVCO-compressed super-chunk (e.g., 64 KiB or 256 KiB).
+    pub chunk_size: usize,
+}
+
+impl StripedOptions {
+    pub fn lanes8() -> Self {
+        Self {
+            lanes: 8,
+            epoch_size: 16 * 1024,
+            chunk_size: 256 * 1024,
+        }
+    }
+
+    pub fn lanes16() -> Self {
+        Self {
+            lanes: 16,
+            epoch_size: 32 * 1024,
+            chunk_size: 256 * 1024,
+        }
+    }
+
+    pub fn lanes32() -> Self {
+        Self {
+            lanes: 32,
+            epoch_size: 32 * 1024,
+            chunk_size: 256 * 1024,
+        }
+    }
+}
+
+#[inline(always)]
+fn read_u32_le(src: &[u8], pos: usize) -> u32 {
+    u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap())
+}
+
+#[inline(always)]
+fn read_u64_le(src: &[u8], pos: usize) -> u64 {
+    u64::from_le_bytes(src[pos..pos + 8].try_into().unwrap())
+}
+
+#[inline(always)]
+fn hash4(v: u32) -> usize {
+    (v.wrapping_mul(2_654_435_761) >> (32 - HASH_BITS)) as usize
+}
+
+#[inline(always)]
+fn match_len_at(src: &[u8], a: usize, b: usize, limit: usize) -> usize {
+    if b >= limit {
+        return 0;
+    }
+    let mut len = 0usize;
+    let max_len = limit - b;
+    while len + 8 <= max_len {
+        let diff = read_u64_le(src, a + len) ^ read_u64_le(src, b + len);
+        if diff != 0 {
+            return len + (diff.trailing_zeros() >> 3) as usize;
+        }
+        len += 8;
+    }
+    while len < max_len && src[a + len] == src[b + len] {
+        len += 1;
+    }
+    len
+}
+
+#[inline(always)]
+fn push_varlen(dst: &mut Vec<u8>, v: usize) {
+    if v < 255 {
+        dst.push(v as u8);
+    } else {
+        dst.push(255);
+        dst.extend_from_slice(&((v - 255) as u16).to_le_bytes());
+    }
+}
+
+#[inline(always)]
+fn read_varlen(src: &[u8], idx: &mut usize) -> Result<usize, String> {
+    let b = *src.get(*idx).ok_or("striped varlen OOB")?;
+    *idx += 1;
+    if b < 255 {
+        Ok(usize::from(b))
+    } else {
+        let lo = *src.get(*idx).ok_or("striped varlen u16 OOB")?;
+        let hi = *src.get(*idx + 1).ok_or("striped varlen u16 OOB")?;
+        *idx += 2;
+        Ok(255 + usize::from(u16::from_le_bytes([lo, hi])))
+    }
+}
+
+/// 2-way 4B hash table storing recent positions (used for shared read-only epoch history + lane local).
+struct HistoryHash {
+    slots: Vec<[u32; 2]>,
+}
+
+impl HistoryHash {
+    fn new() -> Self {
+        Self {
+            slots: vec![[u32::MAX; 2]; HASH_SIZE],
+        }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, src: &[u8], pos: usize) {
+        let h = hash4(read_u32_le(src, pos));
+        let s = &mut self.slots[h];
+        s[1] = s[0];
+        s[0] = pos as u32;
+    }
+
+    #[inline(always)]
+    fn probe_legal(
+        &self,
+        src: &[u8],
+        pos: usize,
+        min_pos: usize,
+        epoch_start: usize,
+        lane_start: usize,
+        limit: usize,
+    ) -> Option<(usize, u16)> {
+        let v = read_u32_le(src, pos);
+        let s = self.slots[hash4(v)];
+        let mut best_len = 0usize;
+        let mut best_off = 0u16;
+        for &cand in &s {
+            if cand == u32::MAX {
+                break;
+            }
+            let c = cand as usize;
+            // Wavefront legality: either strictly before epoch_start (read-only history,
+            // match MUST NOT cross epoch_start into another lane's in-flight slice!)
+            // OR within this lane's own already-emitted prefix (lane_start..pos).
+            if c >= min_pos && c < pos && (c < epoch_start || c >= lane_start) {
+                let off = pos - c;
+                let legal_limit = if c < epoch_start {
+                    limit.min(pos + (epoch_start - c))
+                } else {
+                    limit
+                };
+                if off <= MAX_WIN && pos + 4 <= legal_limit && read_u32_le(src, c) == v {
+                    let mlen = 4 + match_len_at(src, c + 4, pos + 4, legal_limit);
+                    if mlen > best_len {
+                        best_len = mlen;
+                        best_off = off as u16;
+                    }
+                }
+            }
+        }
+        if best_len >= MIN_MATCH {
+            Some((best_len, best_off))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Default)]
+struct LaneStreams {
+    cmds: Vec<u8>,
+    lits: Vec<u8>,
+    off_hi: Vec<u8>,
+    off_lo: Vec<u8>,
+    ll_extra: Vec<u8>,
+    ml_extra: Vec<u8>,
+}
+
+/// Encode one lane `[lane_start..lane_end)` using read-only `shared_hist` (`0..epoch_start`)
+/// plus a tiny L1 local hash table (`local_ht`) for intra-lane matches.
+fn encode_lane(
+    src: &[u8],
+    lane_start: usize,
+    lane_end: usize,
+    epoch_start: usize,
+    shared_hist: &HistoryHash,
+    local_ht: &mut [u32; 2048],
+    out: &mut LaneStreams,
+) {
+    out.cmds.clear();
+    out.lits.clear();
+    out.off_hi.clear();
+    out.off_lo.clear();
+    out.ll_extra.clear();
+    out.ml_extra.clear();
+
+    if lane_end <= lane_start {
+        return;
+    }
+    let min_pos = lane_start.saturating_sub(MAX_WIN);
+    if lane_end - lane_start <= 8 {
+        out.lits.extend_from_slice(&src[lane_start..lane_end]);
+        return;
+    }
+
+    local_ht.fill(u32::MAX);
+    let mut reps = INIT_REPS;
+    let limit = lane_end - 4;
+    let mut anchor = lane_start;
+    let mut pos = lane_start;
+
+    while pos < limit {
+        let v = read_u32_le(src, pos);
+        let mut best_len = 0usize;
+        let mut best_off = 0u16;
+        let mut best_mode = 3u8; // 0..2 = rep, 3 = new
+
+        // 1. Check 3 repeat offsets (legality: c < epoch_start [without crossing epoch_start] || c >= lane_start)
+        for (ri, &r) in reps.iter().enumerate() {
+            let off = r as usize;
+            if off > 0 && pos >= off {
+                let c = pos - off;
+                if c >= min_pos && (c < epoch_start || c >= lane_start) {
+                    let legal_limit = if c < epoch_start {
+                        lane_end.min(pos + (epoch_start - c))
+                    } else {
+                        lane_end
+                    };
+                    if pos + 4 <= legal_limit && read_u32_le(src, c) == v {
+                        let mlen = 4 + match_len_at(src, c + 4, pos + 4, legal_limit);
+                        if mlen > best_len {
+                            best_len = mlen;
+                            best_off = r;
+                            best_mode = ri as u8;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Check intra-lane tiny L1 hash table
+        let lh = (v.wrapping_mul(2_654_435_761) >> 21) as usize;
+        let lc = local_ht[lh];
+        local_ht[lh] = pos as u32;
+        if lc != u32::MAX {
+            let c = lc as usize;
+            if c >= lane_start && c < pos && (pos - c) <= MAX_WIN && read_u32_le(src, c) == v {
+                let mlen = 4 + match_len_at(src, c + 4, pos + 4, lane_end);
+                if mlen > best_len + usize::from(best_mode < 3) {
+                    best_len = mlen;
+                    best_off = (pos - c) as u16;
+                    best_mode = 3;
+                }
+            }
+        }
+
+        // 3. Check shared read-only prior-epoch history hash table
+        if let Some((hlen, hoff)) =
+            shared_hist.probe_legal(src, pos, min_pos, epoch_start, lane_start, lane_end)
+        {
+            if hlen > best_len + usize::from(best_mode < 3) {
+                best_len = hlen;
+                best_off = hoff;
+                best_mode = 3;
+            }
+        }
+
+        if best_len < MIN_MATCH {
+            pos += 1;
+            continue;
+        }
+
+        // Emit sequence: cmd = (ll_code: 3b) | (ml_code: 3b << 3) | (off_mode: 2b << 6)
+        let ll = pos - anchor;
+        out.lits.extend_from_slice(&src[anchor..pos]);
+        let ll_code = if ll < 7 {
+            ll as u8
+        } else {
+            push_varlen(&mut out.ll_extra, ll - 7);
+            7u8
+        };
+        let ml_code = if best_len < MIN_MATCH + 7 {
+            (best_len - MIN_MATCH) as u8
+        } else {
+            push_varlen(&mut out.ml_extra, best_len - (MIN_MATCH + 7));
+            7u8
+        };
+
+        // Check if best_off matches a rep (even if found via hash)
+        let mut off_mode = best_mode;
+        if off_mode == 3 {
+            if best_off == reps[0] {
+                off_mode = 0;
+            } else if best_off == reps[1] {
+                off_mode = 1;
+            } else if best_off == reps[2] {
+                off_mode = 2;
+            }
+        }
+
+        match off_mode {
+            0 => {}
+            1 => reps.swap(0, 1),
+            2 => {
+                let t = reps[2];
+                reps[2] = reps[1];
+                reps[1] = reps[0];
+                reps[0] = t;
+            }
+            _ => {
+                reps[2] = reps[1];
+                reps[1] = reps[0];
+                reps[0] = best_off;
+                let o = best_off - 1;
+                out.off_hi.push((o >> 8) as u8);
+                out.off_lo.push((o & 0xFF) as u8);
+            }
+        }
+
+        out.cmds.push(ll_code | (ml_code << 3) | (off_mode << 6));
+
+        let end_pos = pos + best_len;
+        if best_len <= 16 {
+            for p in (pos + 1)..end_pos.min(limit) {
+                let h = (read_u32_le(src, p).wrapping_mul(2_654_435_761) >> 21) as usize;
+                local_ht[h] = p as u32;
+            }
+        }
+        pos = end_pos;
+        anchor = pos;
+    }
+
+    out.lits.extend_from_slice(&src[anchor..lane_end]);
+}
+
+#[inline]
+fn encode_stream(data: &[u8]) -> Vec<u8> {
+    if data.len() < 32 {
+        let mut out = Vec::with_capacity(1 + data.len());
+        out.push(0);
+        out.extend_from_slice(data);
+        return out;
+    }
+    if data.len() <= 8_192 {
+        if let Some(h) = crate::small_huff::encode(data) {
+            if h.len() + 1 < data.len() {
+                let mut out = Vec::with_capacity(1 + h.len());
+                out.push(2);
+                out.extend_from_slice(&h);
+                return out;
+            }
+        }
+    }
+    let ph = pivco::compress_bytes(data, ByteOptions::ph()).expect("pivco ph");
+    if ph.len() + 1 < data.len() {
+        let mut out = Vec::with_capacity(1 + ph.len());
+        out.push(1);
+        out.extend_from_slice(&ph);
+        out
+    } else {
+        let mut out = Vec::with_capacity(1 + data.len());
+        out.push(0);
+        out.extend_from_slice(data);
+        out
+    }
+}
+
+#[inline]
+fn decode_stream_into(
+    wire: &[u8],
+    decoder: &mut ByteDecoder,
+    out: &mut Vec<u8>,
+    slack: usize,
+) -> Result<usize, String> {
+    let (&mode, payload) = wire.split_first().ok_or("empty striped stream")?;
+    match mode {
+        0 => {
+            out.clear();
+            out.reserve(payload.len() + slack);
+            out.extend_from_slice(payload);
+            if slack > 0 {
+                out.resize(payload.len() + slack, 0);
+            }
+            Ok(payload.len())
+        }
+        1 => {
+            let dec_len = pivco::decompressed_len(payload)
+                .map_err(|e| format!("pivco len: {e}"))? as usize;
+            out.clear();
+            out.resize(dec_len + slack, 0);
+            decoder
+                .decompress_into(payload, &mut out[..dec_len])
+                .map_err(|e| format!("pivco decode: {e}"))?;
+            Ok(dec_len)
+        }
+        2 => crate::small_huff::decode_into(payload, out, slack),
+        _ => Err(format!("unknown striped mode {mode}")),
+    }
+}
+
+pub fn compress(src: &[u8], opts: StripedOptions) -> Vec<u8> {
+    let lanes = opts.lanes.clamp(1, 32);
+    let epoch_size = opts.epoch_size.max(lanes * 64);
+    let chunk_size = opts.chunk_size.max(epoch_size);
+
+    let mut out = Vec::with_capacity(src.len() / 2 + 64);
+    out.extend_from_slice(&(src.len() as u64).to_le_bytes());
+    out.push(lanes as u8);
+    out.extend_from_slice(&(epoch_size as u32).to_le_bytes());
+    if src.is_empty() {
+        return out;
+    }
+
+    let mut shared_hist = HistoryHash::new();
+    let mut local_ht = [u32::MAX; 2048];
+    let mut lane_bufs: Vec<LaneStreams> = (0..lanes).map(|_| LaneStreams::default()).collect();
+
+    let mut chunk_start = 0usize;
+    while chunk_start < src.len() {
+        let chunk_end = (chunk_start + chunk_size).min(src.len());
+        let chunk_len = chunk_end - chunk_start;
+
+        // Gather all epochs inside this super-chunk into 1 shared set of streams!
+        let mut all_cmds = Vec::with_capacity(chunk_len / 8);
+        let mut all_lits = Vec::with_capacity(chunk_len / 2);
+        let mut all_off_hi = Vec::with_capacity(chunk_len / 16);
+        let mut all_off_lo = Vec::with_capacity(chunk_len / 16);
+        let mut all_ll_extra = Vec::new();
+        let mut all_ml_extra = Vec::new();
+        // Per-epoch, per-lane metadata: (cmd_count: u16, lit_len: u16, off_count: u16, ll_ex_len: u16, ml_ex_len: u16)
+        let mut meta: Vec<u16> = Vec::new();
+        let mut num_epochs = 0u16;
+
+        let mut epoch_start = chunk_start;
+        while epoch_start < chunk_end {
+            let epoch_end = (epoch_start + epoch_size).min(chunk_end);
+            let epoch_len = epoch_end - epoch_start;
+            let base_lane = epoch_len / lanes;
+            let rem_lane = epoch_len % lanes;
+
+            let mut cur = epoch_start;
+            for l in 0..lanes {
+                let llen = base_lane + usize::from(l < rem_lane);
+                let l_end = cur + llen;
+                encode_lane(
+                    src,
+                    cur,
+                    l_end,
+                    epoch_start,
+                    &shared_hist,
+                    &mut local_ht,
+                    &mut lane_bufs[l],
+                );
+                cur = l_end;
+            }
+
+            // Record lane counts & append lane streams in contiguous per-lane slices
+            // (so CPU/GPU decoder gets exact direct pointers for all N lanes with zero scanning!)
+            for lb in &lane_bufs {
+                meta.push(lb.cmds.len() as u16);
+                meta.push(lb.lits.len() as u16);
+                meta.push(lb.off_hi.len() as u16);
+                meta.push(lb.ll_extra.len() as u16);
+                meta.push(lb.ml_extra.len() as u16);
+                all_cmds.extend_from_slice(&lb.cmds);
+                all_lits.extend_from_slice(&lb.lits);
+                all_off_hi.extend_from_slice(&lb.off_hi);
+                all_off_lo.extend_from_slice(&lb.off_lo);
+                all_ll_extra.extend_from_slice(&lb.ll_extra);
+                all_ml_extra.extend_from_slice(&lb.ml_extra);
+            }
+
+            // Commit this completed epoch into the shared read-only history hash for future epochs!
+            let ins_limit = epoch_end.saturating_sub(4);
+            let mut p = epoch_start;
+            while p < ins_limit {
+                shared_hist.insert(src, p);
+                p += 2; // step=2 keeps encode super fast while covering every 4B match within ±1B!
+            }
+
+            num_epochs += 1;
+            epoch_start = epoch_end;
+        }
+
+        let cmd_w = encode_stream(&all_cmds);
+        let lit_w = encode_stream(&all_lits);
+        let ohi_w = encode_stream(&all_off_hi);
+        let olo_w = all_off_lo; // raw low byte (uniform distribution -> zero encode/decode cost!)
+        let lle_w = encode_stream(&all_ll_extra);
+        let mle_w = encode_stream(&all_ml_extra);
+
+        let meta_bytes = meta.len() * 2;
+        let comp_total = 1 + 4 + 2 + meta_bytes + 24
+            + cmd_w.len()
+            + lit_w.len()
+            + ohi_w.len()
+            + olo_w.len()
+            + lle_w.len()
+            + mle_w.len();
+
+        if comp_total >= chunk_len + 5 {
+            out.push(0x80u8);
+            out.extend_from_slice(&(chunk_len as u32).to_le_bytes());
+            out.extend_from_slice(&src[chunk_start..chunk_end]);
+        } else {
+            out.push(0x00u8);
+            out.extend_from_slice(&(chunk_len as u32).to_le_bytes());
+            out.extend_from_slice(&num_epochs.to_le_bytes());
+            for &m in &meta {
+                out.extend_from_slice(&m.to_le_bytes());
+            }
+            out.extend_from_slice(&(cmd_w.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(lit_w.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(ohi_w.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(olo_w.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(lle_w.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(mle_w.len() as u32).to_le_bytes());
+            out.extend_from_slice(&cmd_w);
+            out.extend_from_slice(&lit_w);
+            out.extend_from_slice(&ohi_w);
+            out.extend_from_slice(&olo_w);
+            out.extend_from_slice(&lle_w);
+            out.extend_from_slice(&mle_w);
+        }
+
+        chunk_start = chunk_end;
+    }
+
+    out
+}
+
+#[derive(Clone, Copy, Default)]
+struct LaneState {
+    out_pos: usize,
+    out_end: usize,
+    cmd_i: usize,
+    cmd_end: usize,
+    lit_i: usize,
+    lit_end: usize,
+    off_i: usize,
+    lle_i: usize,
+    mle_i: usize,
+    reps: [u16; 3],
+}
+
+pub fn decompress(src: &[u8]) -> Result<Vec<u8>, String> {
+    if src.len() < 13 {
+        return Err("truncated striped archive".into());
+    }
+    let total_orig = u64::from_le_bytes(src[0..8].try_into().unwrap()) as usize;
+    let lanes = src[8] as usize;
+    let epoch_size = u32::from_le_bytes(src[9..13].try_into().unwrap()) as usize;
+    if total_orig == 0 {
+        return Ok(Vec::new());
+    }
+    if lanes == 0 || lanes > 32 {
+        return Err("invalid lane count".into());
+    }
+
+    let mut dst: Vec<u8> = Vec::with_capacity(total_orig + 64);
+    #[allow(clippy::uninit_vec)]
+    unsafe {
+        dst.set_len(total_orig + 64);
+    }
+
+    let mut decoder = ByteDecoder::new();
+    let mut cmds = Vec::new();
+    let mut lits = Vec::new();
+    let mut off_hi = Vec::new();
+    let mut ll_extra = Vec::new();
+    let mut ml_extra = Vec::new();
+
+    let mut pos = 13usize;
+    let mut chunk_write = 0usize;
+    let mut lane_states = [LaneState::default(); 32];
+
+    while chunk_write < total_orig {
+        let flags = *src.get(pos).ok_or("truncated striped chunk")?;
+        pos += 1;
+        let chunk_len = u32::from_le_bytes(
+            src.get(pos..pos + 4)
+                .ok_or("truncated striped chunk len")?
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        pos += 4;
+
+        if (flags & 0x80) != 0 {
+            let raw = src
+                .get(pos..pos + chunk_len)
+                .ok_or("truncated raw striped chunk")?;
+            dst[chunk_write..chunk_write + chunk_len].copy_from_slice(raw);
+            pos += chunk_len;
+            chunk_write += chunk_len;
+            continue;
+        }
+
+        let num_epochs = u16::from_le_bytes(
+            src.get(pos..pos + 2)
+                .ok_or("truncated num_epochs")?
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        pos += 2;
+
+        let meta_count = num_epochs * lanes * 5;
+        let meta_bytes = meta_count * 2;
+        let meta_slice = src
+            .get(pos..pos + meta_bytes)
+            .ok_or("truncated striped meta")?;
+        pos += meta_bytes;
+
+        let lens_slice = src
+            .get(pos..pos + 24)
+            .ok_or("truncated striped stream lens")?;
+        pos += 24;
+        let cmd_len = u32::from_le_bytes(lens_slice[0..4].try_into().unwrap()) as usize;
+        let lit_len = u32::from_le_bytes(lens_slice[4..8].try_into().unwrap()) as usize;
+        let ohi_len = u32::from_le_bytes(lens_slice[8..12].try_into().unwrap()) as usize;
+        let olo_len = u32::from_le_bytes(lens_slice[12..16].try_into().unwrap()) as usize;
+        let lle_len = u32::from_le_bytes(lens_slice[16..20].try_into().unwrap()) as usize;
+        let mle_len = u32::from_le_bytes(lens_slice[20..24].try_into().unwrap()) as usize;
+
+        let cmd_w = src.get(pos..pos + cmd_len).ok_or("truncated cmd_w")?;
+        pos += cmd_len;
+        let lit_w = src.get(pos..pos + lit_len).ok_or("truncated lit_w")?;
+        pos += lit_len;
+        let ohi_w = src.get(pos..pos + ohi_len).ok_or("truncated ohi_w")?;
+        pos += ohi_len;
+        let olo_w = src.get(pos..pos + olo_len).ok_or("truncated olo_w")?;
+        pos += olo_len;
+        let lle_w = src.get(pos..pos + lle_len).ok_or("truncated lle_w")?;
+        pos += lle_len;
+        let mle_w = src.get(pos..pos + mle_len).ok_or("truncated mle_w")?;
+        pos += mle_len;
+
+        let _ = decode_stream_into(cmd_w, &mut decoder, &mut cmds, 0)?;
+        let _ = decode_stream_into(lit_w, &mut decoder, &mut lits, 32)?;
+        let _ = decode_stream_into(ohi_w, &mut decoder, &mut off_hi, 0)?;
+        let _ = decode_stream_into(lle_w, &mut decoder, &mut ll_extra, 0)?;
+        let _ = decode_stream_into(mle_w, &mut decoder, &mut ml_extra, 0)?;
+
+        let dst_base = dst.as_mut_ptr();
+        let lit_ptr = lits.as_ptr();
+
+        let mut cmd_cur = 0usize;
+        let mut lit_cur = 0usize;
+        let mut off_cur = 0usize;
+        let mut lle_cur = 0usize;
+        let mut mle_cur = 0usize;
+        let mut meta_idx = 0usize;
+        let mut epoch_write = chunk_write;
+        let chunk_end = chunk_write + chunk_len;
+
+        for _ep in 0..num_epochs {
+            let epoch_len = (chunk_end - epoch_write).min(epoch_size);
+            let base_lane = epoch_len / lanes;
+            let rem_lane = epoch_len % lanes;
+
+            let mut out_cur = epoch_write;
+            let mut active = 0usize;
+            for l in 0..lanes {
+                let llen = base_lane + usize::from(l < rem_lane);
+                let read_u16 = |idx: &mut usize| -> usize {
+                    let b0 = meta_slice[*idx];
+                    let b1 = meta_slice[*idx + 1];
+                    *idx += 2;
+                    usize::from(u16::from_le_bytes([b0, b1]))
+                };
+                let c_n = read_u16(&mut meta_idx);
+                let l_n = read_u16(&mut meta_idx);
+                let o_n = read_u16(&mut meta_idx);
+                let le_n = read_u16(&mut meta_idx);
+                let me_n = read_u16(&mut meta_idx);
+
+                lane_states[l] = LaneState {
+                    out_pos: out_cur,
+                    out_end: out_cur + llen,
+                    cmd_i: cmd_cur,
+                    cmd_end: cmd_cur + c_n,
+                    lit_i: lit_cur,
+                    lit_end: lit_cur + l_n,
+                    off_i: off_cur,
+                    lle_i: lle_cur,
+                    mle_i: mle_cur,
+                    reps: INIT_REPS,
+                };
+                if c_n > 0 {
+                    active += 1;
+                }
+                out_cur += llen;
+                cmd_cur += c_n;
+                lit_cur += l_n;
+                off_cur += o_n;
+                lle_cur += le_n;
+                mle_cur += me_n;
+            }
+
+            // Lockstep striped execution across all `lanes`!
+            // Every lane writes to a disjoint [out_pos..out_end) slice and reads only from
+            // its own already-written prefix OR read-only prior epochs (< epoch_write).
+            while active > 0 {
+                for st in &mut lane_states[..lanes] {
+                    if st.cmd_i >= st.cmd_end {
+                        continue;
+                    }
+                    let cmd = unsafe { *cmds.get_unchecked(st.cmd_i) };
+                    st.cmd_i += 1;
+                    if st.cmd_i == st.cmd_end {
+                        active -= 1;
+                    }
+
+                    let ll_code = (cmd & 0x07) as usize;
+                    let ll = if ll_code < 7 {
+                        ll_code
+                    } else {
+                        7 + read_varlen(&ll_extra, &mut st.lle_i)?
+                    };
+
+                    if ll > 0 {
+                        if st.lit_i + ll > st.lit_end || st.out_pos + ll > st.out_end {
+                            return Err("striped lit OOB".into());
+                        }
+                        unsafe {
+                            if st.out_pos + ll + 16 <= st.out_end {
+                                wildcopy_16(dst_base.add(st.out_pos), lit_ptr.add(st.lit_i), ll);
+                            } else {
+                                core::ptr::copy_nonoverlapping(
+                                    lit_ptr.add(st.lit_i),
+                                    dst_base.add(st.out_pos),
+                                    ll,
+                                );
+                            }
+                        }
+                        st.lit_i += ll;
+                        st.out_pos += ll;
+                    }
+
+                    let ml_code = ((cmd >> 3) & 0x07) as usize;
+                    let ml = if ml_code < 7 {
+                        MIN_MATCH + ml_code
+                    } else {
+                        MIN_MATCH + 7 + read_varlen(&ml_extra, &mut st.mle_i)?
+                    };
+
+                    let off_mode = cmd >> 6;
+                    let offset = match off_mode {
+                        0 => st.reps[0] as usize,
+                        1 => {
+                            st.reps.swap(0, 1);
+                            st.reps[0] as usize
+                        }
+                        2 => {
+                            let t = st.reps[2];
+                            st.reps[2] = st.reps[1];
+                            st.reps[1] = st.reps[0];
+                            st.reps[0] = t;
+                            t as usize
+                        }
+                        _ => {
+                            let hi = u16::from(unsafe { *off_hi.get_unchecked(st.off_i) });
+                            let lo = u16::from(unsafe { *olo_w.get_unchecked(st.off_i) });
+                            st.off_i += 1;
+                            let o = ((hi << 8) | lo) + 1;
+                            st.reps[2] = st.reps[1];
+                            st.reps[1] = st.reps[0];
+                            st.reps[0] = o;
+                            o as usize
+                        }
+                    };
+
+                    if offset == 0 || offset > st.out_pos || st.out_pos + ml > st.out_end {
+                        return Err("striped match OOB".into());
+                    }
+                    unsafe {
+                        if st.out_pos + ml + 16 <= st.out_end {
+                            copy_match_simd(dst_base.add(st.out_pos), offset, ml);
+                        } else {
+                            let mut d = dst_base.add(st.out_pos);
+                            let mut s = d.sub(offset);
+                            for _ in 0..ml {
+                                *d = *s;
+                                d = d.add(1);
+                                s = s.add(1);
+                            }
+                        }
+                    }
+                    st.out_pos += ml;
+                }
+            }
+
+            // Copy tail literals for each lane (note: use exact copy_nonoverlapping so adjacent
+            // lanes don't overwrite each other's first 16 bytes with wildcopy_16!)
+            for st in &lane_states[..lanes] {
+                let rem = st.lit_end - st.lit_i;
+                if st.out_pos + rem != st.out_end {
+                    return Err("striped lane tail mismatch".into());
+                }
+                if rem > 0 {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            lit_ptr.add(st.lit_i),
+                            dst_base.add(st.out_pos),
+                            rem,
+                        );
+                    }
+                }
+            }
+
+            epoch_write += epoch_len;
+        }
+
+        chunk_write += chunk_len;
+    }
+
+    dst.truncate(total_orig);
+    Ok(dst)
+}
