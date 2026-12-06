@@ -122,9 +122,9 @@ fn push_varlen(dst: &mut Vec<u8>, extra: usize) {
 }
 
 #[inline(always)]
-fn read_varlen(src: &[u8], idx: &mut usize) -> Result<usize, String> {
+fn read_varlen(src: &[u8], idx: &mut usize) -> Result<usize, &'static str> {
     if *idx >= src.len() {
-        return Err("lzpc varlen OOB".into());
+        return Err("lzpc varlen OOB");
     }
     let b = unsafe { *src.get_unchecked(*idx) };
     *idx += 1;
@@ -132,7 +132,7 @@ fn read_varlen(src: &[u8], idx: &mut usize) -> Result<usize, String> {
         Ok(b as usize)
     } else if b == 254 {
         if *idx + 2 > src.len() {
-            return Err("lzpc varlen u16 OOB".into());
+            return Err("lzpc varlen u16 OOB");
         }
         let v = u16::from_le_bytes(unsafe {
             [*src.get_unchecked(*idx), *src.get_unchecked(*idx + 1)]
@@ -141,7 +141,7 @@ fn read_varlen(src: &[u8], idx: &mut usize) -> Result<usize, String> {
         Ok(254 + v)
     } else {
         if *idx + 4 > src.len() {
-            return Err("lzpc varlen u32 OOB".into());
+            return Err("lzpc varlen u32 OOB");
         }
         let v = u32::from_le_bytes(unsafe {
             [
@@ -152,7 +152,7 @@ fn read_varlen(src: &[u8], idx: &mut usize) -> Result<usize, String> {
             ]
         }) as usize;
         if v > CHUNK_SIZE {
-            return Err("lzpc varlen exceeds chunk size".into());
+            return Err("lzpc varlen exceeds chunk size");
         }
         *idx += 4;
         Ok(v)
@@ -1616,8 +1616,7 @@ impl FastAlignedDecodeScratch {
 
 /// 2x-unrolled pure-near `u16` execution loop operating directly on little-endian `off16_bytes`:
 /// - Works zero-copy directly on wire bytes for `flag 0x04` OR NEON-zipped bytes for `flag 0x01`!
-/// - Loads 2 tokens (`u16`) + 2 offsets (`u32`) in 2 loads, ZERO `off == 0` checks,
-///   ZERO offset bounds checks after 64 KiB, and `wildcopy_16` for long literals!
+/// - `Result<(), &'static str>` (zero `String` drop glue in hot loop!) + NEON `copy16_fast` + `copy_match_overlap_cold`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn execute_lz_u16_bytes(
@@ -1629,7 +1628,7 @@ fn execute_lz_u16_bytes(
     off16_bytes: &[u8],
     ll_ex: &[u8],
     ml_ex: &[u8],
-) -> Result<(), String> {
+) -> Result<(), &'static str> {
     let n_seqs = tokens.len();
     debug_assert!(off16_bytes.len() >= n_seqs * 2);
     let lits_n = lits.len();
@@ -1653,22 +1652,20 @@ fn execute_lz_u16_bytes(
 
         if ll_code < 15 && ml_code <= 12 {
             unsafe {
-                let lv = core::ptr::read_unaligned(lit_ptr.add(lit_pos).cast::<[u8; 16]>());
-                core::ptr::write_unaligned(dst_ptr.add(out_pos).cast::<[u8; 16]>(), lv);
+                copy16_fast(dst_ptr.add(out_pos), lit_ptr.add(lit_pos));
             }
             lit_pos += ll_code;
             out_pos += ll_code;
             if off > out_pos {
-                return Err("lzpc match offset OOB".into());
+                return Err("lzpc match offset OOB");
             }
             let ml = 4 + ml_code;
             unsafe {
                 let d = dst_ptr.add(out_pos);
                 if off >= 16 {
-                    let m0 = core::ptr::read_unaligned(d.sub(off).cast::<[u8; 16]>());
-                    core::ptr::write_unaligned(d.cast::<[u8; 16]>(), m0);
+                    copy16_fast(d, d.sub(off));
                 } else {
-                    copy_match_simd(d, off, ml);
+                    copy_match_overlap_cold(d, off, ml, block_end - out_pos);
                 }
             }
             out_pos += ml;
@@ -1682,11 +1679,11 @@ fn execute_lz_u16_bytes(
             15 + read_varlen(ll_ex, &mut lle_i)?
         };
         if ll > 0 {
-            if lit_pos + ll > lits_n || out_pos + ll > block_end {
-                return Err("lzpc lit OOB".into());
+            if ll > lits_n - lit_pos || ll > block_end - out_pos {
+                return Err("lzpc lit OOB");
             }
             unsafe {
-                if lits_n - lit_pos >= ll + 16 && block_end - out_pos >= ll + 16 {
+                if lits_n - lit_pos >= ll + 32 && block_end - out_pos >= ll + 32 {
                     wildcopy_16(dst_ptr.add(out_pos), lit_ptr.add(lit_pos), ll);
                 } else {
                     core::ptr::copy_nonoverlapping(lit_ptr.add(lit_pos), dst_ptr.add(out_pos), ll);
@@ -1700,11 +1697,11 @@ fn execute_lz_u16_bytes(
         } else {
             19 + read_varlen(ml_ex, &mut mle_i)?
         };
-        if off > out_pos || out_pos + ml > block_end {
-            return Err("lzpc match OOB".into());
+        if off > out_pos || ml > block_end - out_pos {
+            return Err("lzpc match OOB");
         }
         unsafe {
-            copy_match_simd(dst_ptr.add(out_pos), off, ml);
+            copy_match_overlap_cold(dst_ptr.add(out_pos), off, ml, block_end - out_pos);
         }
         out_pos += ml;
         i += 1;
@@ -1712,7 +1709,7 @@ fn execute_lz_u16_bytes(
 
     // Phase B (ULTRA-HOT 2x-UNROLLED LOOP after 64 KiB): ZERO OFFSET BOUNDS CHECKS!
     // 2 fast sequences consume <= 28 lits (+16 slack = 44) and write <= 64 bytes (+16 slack = 80).
-    if out_pos >= 65_536 && n_seqs - i >= 2 && block_end >= out_pos + 80 && lits_n >= lit_pos + 44 {
+    if out_pos >= 65_536 && n_seqs - i >= 2 && block_end - out_pos >= 80 && lits_n - lit_pos >= 44 {
         unsafe {
             let mut dst_p = dst_ptr.add(out_pos);
             let safe_dst_end = dst_ptr.add(block_end - 80);
@@ -1735,32 +1732,28 @@ fn execute_lz_u16_bytes(
 
                 if ll0 < 15 && ml0 <= 12 && ll1 < 15 && ml1 <= 12 {
                     // Sequence 0
-                    let lv0 = core::ptr::read_unaligned(lit_p.cast::<[u8; 16]>());
-                    core::ptr::write_unaligned(dst_p.cast::<[u8; 16]>(), lv0);
+                    copy16_fast(dst_p, lit_p);
                     lit_p = lit_p.add(ll0);
                     dst_p = dst_p.add(ll0);
                     let off0 = 1 + (o2 & 0xFFFF) as usize;
                     let mlen0 = 4 + ml0;
                     if off0 >= 16 {
-                        let m0 = core::ptr::read_unaligned(dst_p.sub(off0).cast::<[u8; 16]>());
-                        core::ptr::write_unaligned(dst_p.cast::<[u8; 16]>(), m0);
+                        copy16_fast(dst_p, dst_p.sub(off0));
                     } else {
-                        copy_match_simd(dst_p, off0, mlen0);
+                        copy_match_overlap_cold(dst_p, off0, mlen0, 64);
                     }
                     dst_p = dst_p.add(mlen0);
 
                     // Sequence 1
-                    let lv1 = core::ptr::read_unaligned(lit_p.cast::<[u8; 16]>());
-                    core::ptr::write_unaligned(dst_p.cast::<[u8; 16]>(), lv1);
+                    copy16_fast(dst_p, lit_p);
                     lit_p = lit_p.add(ll1);
                     dst_p = dst_p.add(ll1);
                     let off1 = 1 + (o2 >> 16) as usize;
                     let mlen1 = 4 + ml1;
                     if off1 >= 16 {
-                        let m1 = core::ptr::read_unaligned(dst_p.sub(off1).cast::<[u8; 16]>());
-                        core::ptr::write_unaligned(dst_p.cast::<[u8; 16]>(), m1);
+                        copy16_fast(dst_p, dst_p.sub(off1));
                     } else {
-                        copy_match_simd(dst_p, off1, mlen1);
+                        copy_match_overlap_cold(dst_p, off1, mlen1, 64);
                     }
                     dst_p = dst_p.add(mlen1);
 
@@ -1780,10 +1773,10 @@ fn execute_lz_u16_bytes(
                     15 + read_varlen(ll_ex, &mut lle_i)?
                 };
                 if ll > 0 {
-                    if cur_lit + ll > lits_n || cur_out + ll > block_end {
-                        return Err("lzpc lit OOB".into());
+                    if ll > lits_n - cur_lit || ll > block_end - cur_out {
+                        return Err("lzpc lit OOB");
                     }
-                    if lits_n - cur_lit >= ll + 16 && block_end - cur_out >= ll + 16 {
+                    if lits_n - cur_lit >= ll + 32 && block_end - cur_out >= ll + 32 {
                         wildcopy_16(dst_p, lit_p, ll);
                     } else {
                         core::ptr::copy_nonoverlapping(lit_p, dst_p, ll);
@@ -1798,10 +1791,15 @@ fn execute_lz_u16_bytes(
                 };
                 let off0 = 1 + (o2 & 0xFFFF) as usize;
                 let cur_out2 = dst_p.offset_from(dst_ptr) as usize;
-                if cur_out2 + ml > block_end {
-                    return Err("lzpc match OOB".into());
+                let rem_dst = block_end - cur_out2;
+                if ml > rem_dst {
+                    return Err("lzpc match OOB");
                 }
-                copy_match_simd(dst_p, off0, ml);
+                if off0 >= 16 && rem_dst >= ml + 32 {
+                    copy_match_simd(dst_p, off0, ml);
+                } else {
+                    copy_match_overlap_cold(dst_p, off0, ml, rem_dst);
+                }
                 dst_p = dst_p.add(ml);
             }
 
@@ -1822,8 +1820,8 @@ fn execute_lz_u16_bytes(
             15 + read_varlen(ll_ex, &mut lle_i)?
         };
         if ll > 0 {
-            if lit_pos + ll > lits_n || out_pos + ll > block_end {
-                return Err("lzpc tail lit OOB".into());
+            if ll > lits_n - lit_pos || ll > block_end - out_pos {
+                return Err("lzpc tail lit OOB");
             }
             unsafe {
                 core::ptr::copy_nonoverlapping(lit_ptr.add(lit_pos), dst_ptr.add(out_pos), ll);
@@ -1837,22 +1835,22 @@ fn execute_lz_u16_bytes(
             19 + read_varlen(ml_ex, &mut mle_i)?
         };
         let off = 1 + unsafe { core::ptr::read_unaligned(off_ptr.add(i * 2).cast::<u16>()).to_le() as usize };
-        if off > out_pos || out_pos + ml > block_end {
-            return Err("lzpc tail match OOB".into());
+        if off > out_pos || ml > block_end - out_pos {
+            return Err("lzpc tail match OOB");
         }
         unsafe {
-            copy_match_simd(dst_ptr.add(out_pos), off, ml);
+            copy_match_overlap_cold(dst_ptr.add(out_pos), off, ml, block_end - out_pos);
         }
         out_pos += ml;
         i += 1;
     }
 
     if lle_i != ll_ex.len() || mle_i != ml_ex.len() {
-        return Err("lzpc trailing varlen bytes".into());
+        return Err("lzpc trailing varlen bytes");
     }
     let rem = lits_n - lit_pos;
     if out_pos + rem != block_end {
-        return Err("lzpc block tail mismatch".into());
+        return Err("lzpc block tail mismatch");
     }
     if rem > 0 {
         unsafe {
@@ -1862,7 +1860,8 @@ fn execute_lz_u16_bytes(
     Ok(())
 }
 
-/// Tight raw-pointer `u32` execution loop (for chunks with `rep0`/`far`), const-generic on `HOISTED_OFF_OK`.
+/// Tight raw-pointer `u32` execution loop (for chunks with `rep`/`far`), const-generic on `HOISTED_OFF_OK`.
+/// Uses `Result<(), &'static str>` + NEON `copy16_fast` + `copy_match_overlap_cold`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
@@ -1874,7 +1873,7 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
     off32: &[u32],
     ll_ex: &[u8],
     ml_ex: &[u8],
-) -> Result<(), String> {
+) -> Result<(), &'static str> {
     let n_seqs = tokens.len();
     let lits_n = lits.len();
     let lit_ptr = lits.as_ptr();
@@ -1888,7 +1887,7 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
     let mut mle_i = 0usize;
     let mut i = 0usize;
 
-    if HOISTED_OFF_OK && n_seqs >= 2 && block_end >= out_pos + 80 && lits_n >= lit_pos + 44 {
+    if HOISTED_OFF_OK && n_seqs >= 2 && block_end - out_pos >= 80 && lits_n - lit_pos >= 44 {
         unsafe {
             let mut dst_p = dst_ptr.add(out_pos);
             let safe_dst_end = dst_ptr.add(block_end - 80);
@@ -1911,29 +1910,25 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
                     let off0 = *off_p as usize;
                     let off1 = *off_p.add(1) as usize;
 
-                    let lv0 = core::ptr::read_unaligned(lit_p.cast::<[u8; 16]>());
-                    core::ptr::write_unaligned(dst_p.cast::<[u8; 16]>(), lv0);
+                    copy16_fast(dst_p, lit_p);
                     lit_p = lit_p.add(ll0);
                     dst_p = dst_p.add(ll0);
                     let mlen0 = 4 + ml0;
                     if off0 >= 16 {
-                        let m0 = core::ptr::read_unaligned(dst_p.sub(off0).cast::<[u8; 16]>());
-                        core::ptr::write_unaligned(dst_p.cast::<[u8; 16]>(), m0);
+                        copy16_fast(dst_p, dst_p.sub(off0));
                     } else {
-                        copy_match_simd(dst_p, off0, mlen0);
+                        copy_match_overlap_cold(dst_p, off0, mlen0, 64);
                     }
                     dst_p = dst_p.add(mlen0);
 
-                    let lv1 = core::ptr::read_unaligned(lit_p.cast::<[u8; 16]>());
-                    core::ptr::write_unaligned(dst_p.cast::<[u8; 16]>(), lv1);
+                    copy16_fast(dst_p, lit_p);
                     lit_p = lit_p.add(ll1);
                     dst_p = dst_p.add(ll1);
                     let mlen1 = 4 + ml1;
                     if off1 >= 16 {
-                        let m1 = core::ptr::read_unaligned(dst_p.sub(off1).cast::<[u8; 16]>());
-                        core::ptr::write_unaligned(dst_p.cast::<[u8; 16]>(), m1);
+                        copy16_fast(dst_p, dst_p.sub(off1));
                     } else {
-                        copy_match_simd(dst_p, off1, mlen1);
+                        copy_match_overlap_cold(dst_p, off1, mlen1, 64);
                     }
                     dst_p = dst_p.add(mlen1);
 
@@ -1953,10 +1948,10 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
                     15 + read_varlen(ll_ex, &mut lle_i)?
                 };
                 if ll > 0 {
-                    if cur_lit + ll > lits_n || cur_out + ll > block_end {
-                        return Err("lzpc lit OOB".into());
+                    if ll > lits_n - cur_lit || ll > block_end - cur_out {
+                        return Err("lzpc lit OOB");
                     }
-                    if lits_n - cur_lit >= ll + 16 && block_end - cur_out >= ll + 16 {
+                    if lits_n - cur_lit >= ll + 32 && block_end - cur_out >= ll + 32 {
                         wildcopy_16(dst_p, lit_p, ll);
                     } else {
                         core::ptr::copy_nonoverlapping(lit_p, dst_p, ll);
@@ -1970,10 +1965,15 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
                     19 + read_varlen(ml_ex, &mut mle_i)?
                 };
                 let cur_out2 = dst_p.offset_from(dst_ptr) as usize;
-                if cur_out2 + ml > block_end {
-                    return Err("lzpc match OOB".into());
+                let rem_dst = block_end - cur_out2;
+                if ml > rem_dst {
+                    return Err("lzpc match OOB");
                 }
-                copy_match_simd(dst_p, off0, ml);
+                if off0 >= 16 && rem_dst >= ml + 32 {
+                    copy_match_simd(dst_p, off0, ml);
+                } else {
+                    copy_match_overlap_cold(dst_p, off0, ml, rem_dst);
+                }
                 dst_p = dst_p.add(ml);
             }
 
@@ -1981,7 +1981,7 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
             lit_pos = lit_p.offset_from(lit_ptr) as usize;
             i = tok_p.offset_from(tok_ptr) as usize;
         }
-    } else if !HOISTED_OFF_OK && block_end >= out_pos + 40 && lits_n >= lit_pos + 16 {
+    } else if !HOISTED_OFF_OK && block_end - out_pos >= 40 && lits_n - lit_pos >= 16 {
         unsafe {
             let mut dst_p = dst_ptr.add(out_pos);
             let safe_dst_end = dst_ptr.add(block_end - 40);
@@ -2000,23 +2000,21 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
                 off_p = off_p.add(1);
 
                 if ll_code < 15 && ml_code <= 12 {
-                    let lv = core::ptr::read_unaligned(lit_p.cast::<[u8; 16]>());
-                    core::ptr::write_unaligned(dst_p.cast::<[u8; 16]>(), lv);
+                    copy16_fast(dst_p, lit_p);
                     lit_p = lit_p.add(ll_code);
                     dst_p = dst_p.add(ll_code);
 
                     if !HOISTED_OFF_OK {
                         let cur_out = dst_p.offset_from(dst_ptr) as usize;
                         if off > cur_out {
-                            return Err("lzpc match offset OOB".into());
+                            return Err("lzpc match offset OOB");
                         }
                     }
                     let ml = 4 + ml_code;
                     if off >= 16 {
-                        let m0 = core::ptr::read_unaligned(dst_p.sub(off).cast::<[u8; 16]>());
-                        core::ptr::write_unaligned(dst_p.cast::<[u8; 16]>(), m0);
+                        copy16_fast(dst_p, dst_p.sub(off));
                     } else {
-                        copy_match_simd(dst_p, off, ml);
+                        copy_match_overlap_cold(dst_p, off, ml, 64);
                     }
                     dst_p = dst_p.add(ml);
                     continue;
@@ -2030,10 +2028,10 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
                     15 + read_varlen(ll_ex, &mut lle_i)?
                 };
                 if ll > 0 {
-                    if cur_lit + ll > lits_n || cur_out + ll > block_end {
-                        return Err("lzpc lit OOB".into());
+                    if ll > lits_n - cur_lit || ll > block_end - cur_out {
+                        return Err("lzpc lit OOB");
                     }
-                    if lits_n - cur_lit >= ll + 16 && block_end - cur_out >= ll + 16 {
+                    if lits_n - cur_lit >= ll + 32 && block_end - cur_out >= ll + 32 {
                         wildcopy_16(dst_p, lit_p, ll);
                     } else {
                         core::ptr::copy_nonoverlapping(lit_p, dst_p, ll);
@@ -2047,10 +2045,11 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
                     19 + read_varlen(ml_ex, &mut mle_i)?
                 };
                 let cur_out2 = dst_p.offset_from(dst_ptr) as usize;
-                if (!HOISTED_OFF_OK && off > cur_out2) || cur_out2 + ml > block_end {
-                    return Err("lzpc match OOB".into());
+                let rem_dst = block_end - cur_out2;
+                if (!HOISTED_OFF_OK && off > cur_out2) || ml > rem_dst {
+                    return Err("lzpc match OOB");
                 }
-                copy_match_simd(dst_p, off, ml);
+                copy_match_overlap_cold(dst_p, off, ml, rem_dst);
                 dst_p = dst_p.add(ml);
             }
 
@@ -2070,8 +2069,8 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
             15 + read_varlen(ll_ex, &mut lle_i)?
         };
         if ll > 0 {
-            if lit_pos + ll > lits_n || out_pos + ll > block_end {
-                return Err("lzpc tail lit OOB".into());
+            if ll > lits_n - lit_pos || ll > block_end - out_pos {
+                return Err("lzpc tail lit OOB");
             }
             unsafe {
                 core::ptr::copy_nonoverlapping(lit_ptr.add(lit_pos), dst_ptr.add(out_pos), ll);
@@ -2085,22 +2084,22 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
             19 + read_varlen(ml_ex, &mut mle_i)?
         };
         let off = unsafe { *off_ptr.add(i) as usize };
-        if off == 0 || off > out_pos || out_pos + ml > block_end {
-            return Err("lzpc tail match OOB".into());
+        if off == 0 || off > out_pos || ml > block_end - out_pos {
+            return Err("lzpc tail match OOB");
         }
         unsafe {
-            copy_match_simd(dst_ptr.add(out_pos), off, ml);
+            copy_match_overlap_cold(dst_ptr.add(out_pos), off, ml, block_end - out_pos);
         }
         out_pos += ml;
         i += 1;
     }
 
     if lle_i != ll_ex.len() || mle_i != ml_ex.len() {
-        return Err("lzpc trailing varlen bytes".into());
+        return Err("lzpc trailing varlen bytes");
     }
     let rem = lits_n - lit_pos;
     if out_pos + rem != block_end {
-        return Err("lzpc block tail mismatch".into());
+        return Err("lzpc block tail mismatch");
     }
     if rem > 0 {
         unsafe {
@@ -2362,7 +2361,8 @@ fn decompress_aligned_into(
                     off16_bytes,
                     ll_ex,
                     ml_ex,
-                )?;
+                )
+                .map_err(String::from)?;
                 out_base += blen;
                 Ok(())
             })(),
@@ -2436,7 +2436,8 @@ fn decompress_aligned_into(
                         &s.off16_bytes[..n_seqs * 2],
                         ll_ex,
                         ml_ex,
-                    )?;
+                    )
+                    .map_err(String::from)?;
                 } else {
                     let max_off = unpack_aligned_offsets_u32(
                         ohi_slice,
@@ -2466,7 +2467,8 @@ fn decompress_aligned_into(
                             &s.off32[..n_seqs],
                             ll_ex,
                             ml_ex,
-                        )?;
+                        )
+                        .map_err(String::from)?;
                     } else {
                         execute_lz_u32::<false>(
                             dst.as_mut_ptr(),
@@ -2477,7 +2479,8 @@ fn decompress_aligned_into(
                             &s.off32[..n_seqs],
                             ll_ex,
                             ml_ex,
-                        )?;
+                        )
+                        .map_err(String::from)?;
                     }
                 }
                 out_base += blen;
@@ -2709,6 +2712,7 @@ fn parse_chunk_compact(
         epoch: u32,
         epoch_u: usize,
         reps: [usize; 3],
+        check_reps: bool,
     ) -> (usize, usize, isize) {
         unsafe {
             let v4 = core::ptr::read_unaligned(base.add(p).cast::<u32>()).to_le();
@@ -2716,19 +2720,21 @@ fn parse_chunk_compact(
             let mut best_off = 0usize;
             let mut best_gain = 0isize;
 
-            // Check rep0, rep1, rep2 first (1-byte offset cost!)
-            for &r in &reps {
-                if p >= r && r <= COMPACT_MAX_OFF {
-                    let cr = p - r;
-                    if core::ptr::read_unaligned(base.add(cr).cast::<u32>()).to_le() == v4 {
-                        let ml = 4 + match_len_fast(base, cr + 4, p + 4, match_limit);
-                        let g = compact_match_gain(ml, r, reps);
-                        if g > best_gain {
-                            best_len = ml;
-                            best_off = r;
-                            best_gain = g;
-                            if ml >= 64 {
-                                return (best_len, best_off, best_gain);
+            // Check rep0, rep1, rep2 only near match boundary (saves 3 loads/byte on literal runs!)
+            if check_reps {
+                for &r in &reps {
+                    if p >= r && r <= COMPACT_MAX_OFF {
+                        let cr = p - r;
+                        if core::ptr::read_unaligned(base.add(cr).cast::<u32>()).to_le() == v4 {
+                            let ml = 4 + match_len_fast(base, cr + 4, p + 4, match_limit);
+                            let g = compact_match_gain(ml, r, reps);
+                            if g > best_gain {
+                                best_len = ml;
+                                best_off = r;
+                                best_gain = g;
+                                if ml >= 64 {
+                                    return (best_len, best_off, best_gain);
+                                }
                             }
                         }
                     }
@@ -2785,8 +2791,9 @@ fn parse_chunk_compact(
 
     let mut misses = 64usize;
     while pos < limit {
+        let check_reps = pos <= anchor + 4;
         let (mut m_len, mut m_off, mut m_gain) =
-            unsafe { find_best(base, tags_ptr, pos_ptr, pos, match_limit, epoch, epoch_u, reps) };
+            unsafe { find_best(base, tags_ptr, pos_ptr, pos, match_limit, epoch, epoch_u, reps, check_reps) };
         unsafe { insert_pos(base, tags_ptr, pos_ptr, head_ptr, pos, epoch) };
 
         if m_gain <= 0 {
@@ -2797,22 +2804,22 @@ fn parse_chunk_compact(
         }
         misses = 64;
 
-        // Lazy-1 & Lazy-2: check p+1 (and p+2) for a strictly better match!
+        // Lazy-1 & Lazy-2: check p+1 (and p+2 when short) for a strictly better match!
         let mut m_pos = pos;
-        if m_len < 64 && m_pos + 1 < limit {
+        if m_len < 48 && m_pos + 1 < limit {
             let p1 = m_pos + 1;
             let (l1, o1, g1) =
-                unsafe { find_best(base, tags_ptr, pos_ptr, p1, match_limit, epoch, epoch_u, reps) };
+                unsafe { find_best(base, tags_ptr, pos_ptr, p1, match_limit, epoch, epoch_u, reps, p1 <= anchor + 4) };
             unsafe { insert_pos(base, tags_ptr, pos_ptr, head_ptr, p1, epoch) };
             if g1 > m_gain + 2 {
                 m_pos = p1;
                 m_len = l1;
                 m_off = o1;
                 m_gain = g1;
-                if m_len < 64 && m_pos + 1 < limit {
+                if m_len < 48 && m_pos + 1 < limit {
                     let p2 = m_pos + 1;
                     let (l2, o2, g2) = unsafe {
-                        find_best(base, tags_ptr, pos_ptr, p2, match_limit, epoch, epoch_u, reps)
+                        find_best(base, tags_ptr, pos_ptr, p2, match_limit, epoch, epoch_u, reps, false)
                     };
                     unsafe { insert_pos(base, tags_ptr, pos_ptr, head_ptr, p2, epoch) };
                     if g2 > m_gain + 2 {
@@ -2821,10 +2828,10 @@ fn parse_chunk_compact(
                         m_off = o2;
                     }
                 }
-            } else if m_len < 32 && m_pos + 2 < limit {
+            } else if m_len < 16 && m_pos + 2 < limit {
                 let p2 = m_pos + 2;
                 let (l2, o2, g2) =
-                    unsafe { find_best(base, tags_ptr, pos_ptr, p2, match_limit, epoch, epoch_u, reps) };
+                    unsafe { find_best(base, tags_ptr, pos_ptr, p2, match_limit, epoch, epoch_u, reps, false) };
                 if g2 > m_gain + 4 {
                     unsafe { insert_pos(base, tags_ptr, pos_ptr, head_ptr, p2, epoch) };
                     m_pos = p2;
@@ -3359,6 +3366,7 @@ fn parse_chunk_default(
         epoch: u32,
         epoch_u: usize,
         reps: [usize; 3],
+        check_reps: bool,
     ) -> (usize, usize, isize) {
         unsafe {
             let v8 = core::ptr::read_unaligned(base.add(p).cast::<u64>());
@@ -3374,16 +3382,18 @@ fn parse_chunk_default(
             let mut best_off = 0usize;
             let mut best_gain = 0isize;
 
-            for &r in &reps {
-                if p >= r && r <= MAX_OFFSET {
-                    let cr = p - r;
-                    if core::ptr::read_unaligned(base.add(cr).cast::<u32>()).to_le() == v4 {
-                        let ml = 4 + match_len_fast(base, cr + 4, p + 4, match_limit);
-                        let g = compact_match_gain(ml, r, reps);
-                        if g > best_gain {
-                            best_len = ml;
-                            best_off = r;
-                            best_gain = g;
+            if check_reps {
+                for &r in &reps {
+                    if p >= r && r <= MAX_OFFSET {
+                        let cr = p - r;
+                        if core::ptr::read_unaligned(base.add(cr).cast::<u32>()).to_le() == v4 {
+                            let ml = 4 + match_len_fast(base, cr + 4, p + 4, match_limit);
+                            let g = compact_match_gain(ml, r, reps);
+                            if g > best_gain {
+                                best_len = ml;
+                                best_off = r;
+                                best_gain = g;
+                            }
                         }
                     }
                 }
@@ -3424,10 +3434,11 @@ fn parse_chunk_default(
 
     let mut misses = 32usize;
     while pos < limit {
+        let check_reps = pos <= anchor + 4;
         let (mut m_len, mut m_off, m_gain) =
-            unsafe { probe_and_insert(base, ht2, pos, match_limit, epoch, epoch_u, reps) };
+            unsafe { probe_and_insert(base, ht2, pos, match_limit, epoch, epoch_u, reps, check_reps) };
         if m_gain <= 0 {
-            let step = (misses >> 5).min(3);
+            let step = (misses >> 5).min(4);
             pos += step;
             misses += 1;
             continue;
@@ -3436,9 +3447,9 @@ fn parse_chunk_default(
 
         // 1-step lazy match at pos + 1
         let mut m_pos = pos;
-        if m_len < 32 && pos + 1 < limit {
+        if m_len < 24 && pos + 1 < limit {
             let (l1, o1, g1) =
-                unsafe { probe_and_insert(base, ht2, pos + 1, match_limit, epoch, epoch_u, reps) };
+                unsafe { probe_and_insert(base, ht2, pos + 1, match_limit, epoch, epoch_u, reps, pos + 1 <= anchor + 4) };
             if g1 > m_gain + 2 {
                 m_pos = pos + 1;
                 m_len = l1;
