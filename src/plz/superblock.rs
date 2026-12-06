@@ -666,7 +666,10 @@ impl<'a> SuperblockReader<'a> {
             .checked_add(orig_len)
             .and_then(|n| n.checked_add(32))
             .ok_or_else(|| lz_err!("sb work buffer size overflow"))?;
-        let mut work = vec![0u8; work_len];
+        let mut work = Vec::new();
+        work.try_reserve_exact(work_len)
+            .map_err(|_| lz_err!("sb work buffer allocation failed"))?;
+        work.resize(work_len, 0);
         if dict_len > 0 {
             scratch
                 .decoder
@@ -722,7 +725,11 @@ impl<'a> SuperblockReader<'a> {
         if self.total_orig == 0 {
             return Ok(Vec::new());
         }
-        let mut result = Vec::with_capacity(self.total_orig);
+        let mut result = Vec::new();
+        let initial_cap = self.total_orig.min(self.sb_data.len().saturating_mul(64));
+        result
+            .try_reserve(initial_cap)
+            .map_err(|_| lz_err!("sb output allocation failed"))?;
         let mut work = Vec::new();
         let mut sb_cmds = Vec::new();
         let mut sb_lits = Vec::new();
@@ -742,6 +749,8 @@ impl<'a> SuperblockReader<'a> {
                 .and_then(|n| n.checked_add(32))
                 .ok_or_else(|| lz_err!("sb work buffer size overflow"))?;
             if work.len() < need {
+                work.try_reserve(need - work.len())
+                    .map_err(|_| lz_err!("sb work buffer allocation failed"))?;
                 work.resize(need, 0);
             }
             if dict_len > 0 {

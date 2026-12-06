@@ -717,7 +717,9 @@ fn decode_block_into(
         .and_then(|n| n.checked_add(64))
         .ok_or_else(|| lz_err!("warpwave work_buf size overflow"))?;
     work_buf.clear();
-    work_buf.reserve(need);
+    work_buf
+        .try_reserve(need)
+        .map_err(|_| lz_err!("warpwave work_buf allocation failed"))?;
     work_buf.extend_from_slice(dict);
     work_buf.resize(need, 0);
 
@@ -1115,7 +1117,10 @@ impl<'a> WarpWaveReader<'a> {
         if self.total_orig == 0 {
             return Ok(Vec::new());
         }
-        let mut out = Vec::with_capacity(self.total_orig);
+        let mut out = Vec::new();
+        let initial_cap = self.total_orig.min(self.src.len().saturating_mul(64));
+        out.try_reserve(initial_cap)
+            .map_err(|_| lz_err!("warpwave output allocation failed"))?;
         let mut decoder = ByteDecoder::new();
         let mut cmds = Vec::new();
         let mut lits = Vec::new();

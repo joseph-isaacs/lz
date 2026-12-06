@@ -622,10 +622,15 @@ pub fn decompress(src: &[u8]) -> Result<Vec<u8>> {
     lz_ensure!(lanes > 0 && lanes <= 32, "invalid lane count");
     lz_ensure!(epoch_size > 0, "striped epoch_size must be non-zero");
 
-    let dst_len = total_orig
+    let _ = total_orig
         .checked_add(64)
         .ok_or_else(|| lz_err!("striped output size overflow"))?;
-    let mut dst = vec![0u8; dst_len];
+    let mut dst = Vec::new();
+    let initial_cap = total_orig
+        .min(src.len().saturating_mul(64))
+        .saturating_add(64);
+    dst.try_reserve(initial_cap)
+        .map_err(|_| lz_err!("striped output allocation failed"))?;
 
     let mut decoder = ByteDecoder::new();
     let mut cmds = Vec::new();
@@ -665,6 +670,14 @@ pub fn decompress(src: &[u8]) -> Result<Vec<u8>> {
             let raw = src
                 .get(pos..raw_end)
                 .ok_or_else(|| lz_err!("truncated raw striped chunk"))?;
+            let need = chunk_end
+                .checked_add(64)
+                .ok_or_else(|| lz_err!("striped output size overflow"))?;
+            if dst.len() < need {
+                dst.try_reserve(need - dst.len())
+                    .map_err(|_| lz_err!("striped output allocation failed"))?;
+                dst.resize(need, 0);
+            }
             dst[chunk_write..chunk_end].copy_from_slice(raw);
             pos = raw_end;
             chunk_write = chunk_end;
@@ -691,6 +704,15 @@ pub fn decompress(src: &[u8]) -> Result<Vec<u8>> {
             .get(pos..meta_end)
             .ok_or_else(|| lz_err!("truncated striped meta"))?;
         pos = meta_end;
+
+        let need = chunk_end
+            .checked_add(64)
+            .ok_or_else(|| lz_err!("striped output size overflow"))?;
+        if dst.len() < need {
+            dst.try_reserve(need - dst.len())
+                .map_err(|_| lz_err!("striped output allocation failed"))?;
+            dst.resize(need, 0);
+        }
 
         let stream_lens_end = pos
             .checked_add(24)
