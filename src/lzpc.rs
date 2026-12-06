@@ -1,27 +1,26 @@
 //! LZPC: High-speed Pareto-optimal lossless compression combining LZ77 + PIVCO wavelet-tree entropy coding.
 //!
-//! Round 8 Architecture (`MODE_FAST_LOG`):
-//! - 256 KiB chunks with continuous 1 MiB sliding window across the frame.
-//! - Unified **21-symbol Pow2 Log-Bucket Offsets** (`k = 0..=19` for `1..=1,048,575`, `k = 20` = `rep0`
-//!   with 0 raw bits!):
-//!   - `off_log` has only 21 symbols -> 5-level PIVCO-PH tree (2x faster encode & decode than 256-sym `off_hi`!)
-//!   - Saves 2-5 bits/offset on short/medium distances AND 10-18 bits on every `rep0` match!
-//!   - Unpacked branchlessly (`csel` for `rep0`) into a flat, directly addressable `off32: Vec<u32>` array
-//!     while tracking `max_off` — when `max_off <= out_base`, ALL offset bounds checks are hoisted out
-//!     of the entire chunk's LZ execution loop!
-//! - ZXC-style 4-sequence batched LZ execution loop with single headroom check per 4 sequences.
+//! Round 9 Architecture (`MODE_FAST_LOG2`):
+//! - 256 KiB chunks with 256 KiB (`262,143 B`) sliding window -> GUARANTEES `max_off <= out_base` on
+//!   100% of chunks 1..N so ALL offset bounds checks are hoisted out of Phase-B decode!
+//! - **38-symbol 1-bit-refined Log-Bucket Offsets** (`0..=35` for `1..=262,143`, `36 = rep0`, `37 = rep1`):
+//!   - Saves ~0.4 bits/offset over coarse pow2 buckets + 0 raw bits for `rep0` & `rep1`!
+//!   - 38 symbols -> compact 6-level PIVCO-PH tree.
+//! - Software-pipelined 1-probe-per-step `hash7` (Turbo) / `hash5` (Fast) parser on 64 KiB L1D table
+//!   with ZERO in-loop `rep0` L2 loads (only checks `rep0` once right at `anchor + 1`!).
+//! - Single-pass `unpack_log_offsets` validation + raw-pointer Phase-B decode loop.
 
 use pivco::{ByteDecoder, ByteEncoder, ByteOptions};
 
 use crate::kraken_lz::{self, DecodeScratch, EncodeScratch, KrakenOptions};
 use crate::simd_copy::{copy_match_simd, wildcopy_16};
 
-const MAGIC: [u8; 4] = *b"LZP8";
+const MAGIC: [u8; 4] = *b"LZP9";
 const MODE_KRAKEN: u8 = 0;
-const MODE_FAST_LOG: u8 = 1;
+const MODE_FAST_LOG2: u8 = 1;
 
 const CHUNK_SIZE: usize = 256 * 1024;
-const MAX_OFFSET: usize = (1 << 20) - 1; // 1 MiB sliding window
+const MAX_OFFSET: usize = CHUNK_SIZE - 1; // 262,143 B: guarantees max_off <= out_base on all chunks >= 1!
 const MAX_FRAME_LEN: usize = (u32::MAX as usize) / 2;
 
 const HASH_BITS: usize = 14; // 16,384 × u32 = 64 KiB (100% L1D-resident!)
@@ -31,65 +30,76 @@ const HASH_SHIFT: u32 = 64 - HASH_BITS as u32;
 const PRIME5: u64 = 889_523_592_379;
 const PRIME7: u64 = 582_958_181_504_546_27;
 
-const REP0_SYM: u8 = 20;
-const MAX_LOG_SYM: usize = 20;
+const REP0_SYM: u8 = 36;
+const REP1_SYM: u8 = 37;
+const MAX_LOG_SYM: usize = 37;
 
-const OFF_EBITS: [u8; 21] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0,
-];
-const OFF_BASE: [u32; 21] = [
-    1 << 0,
-    1 << 1,
-    1 << 2,
-    1 << 3,
-    1 << 4,
-    1 << 5,
-    1 << 6,
-    1 << 7,
-    1 << 8,
-    1 << 9,
-    1 << 10,
-    1 << 11,
-    1 << 12,
-    1 << 13,
-    1 << 14,
-    1 << 15,
-    1 << 16,
-    1 << 17,
-    1 << 18,
-    1 << 19,
-    0,
-];
-const OFF_MASK: [u64; 21] = [
-    (1u64 << 0) - 1,
-    (1u64 << 1) - 1,
-    (1u64 << 2) - 1,
-    (1u64 << 3) - 1,
-    (1u64 << 4) - 1,
-    (1u64 << 5) - 1,
-    (1u64 << 6) - 1,
-    (1u64 << 7) - 1,
-    (1u64 << 8) - 1,
-    (1u64 << 9) - 1,
-    (1u64 << 10) - 1,
-    (1u64 << 11) - 1,
-    (1u64 << 12) - 1,
-    (1u64 << 13) - 1,
-    (1u64 << 14) - 1,
-    (1u64 << 15) - 1,
-    (1u64 << 16) - 1,
-    (1u64 << 17) - 1,
-    (1u64 << 18) - 1,
-    (1u64 << 19) - 1,
-    0,
-];
+const fn build_ebits() -> [u8; 38] {
+    let mut t = [0u8; 38];
+    let mut s = 4usize;
+    while s < 36 {
+        let rel = s - 4;
+        let k = 2 + (rel >> 1);
+        t[s] = (k - 1) as u8;
+        s += 1;
+    }
+    t
+}
+
+const fn build_base() -> [u32; 38] {
+    let mut t = [0u32; 38];
+    t[0] = 1;
+    t[1] = 2;
+    t[2] = 3;
+    t[3] = 4;
+    let mut s = 4usize;
+    while s < 36 {
+        let rel = s - 4;
+        let k = 2 + (rel >> 1);
+        let eb = k - 1;
+        let msb2 = 2 + (rel & 1);
+        t[s] = ((msb2 as u32) << eb) + 1;
+        s += 1;
+    }
+    t
+}
+
+const fn build_mask() -> [u64; 38] {
+    let eb = build_ebits();
+    let mut t = [0u64; 38];
+    let mut s = 0usize;
+    while s < 38 {
+        t[s] = (1u64 << eb[s]) - 1;
+        s += 1;
+    }
+    t
+}
+
+static OFF_EBITS: [u8; 38] = build_ebits();
+static OFF_BASE: [u32; 38] = build_base();
+static OFF_MASK: [u64; 38] = build_mask();
+
+#[inline(always)]
+fn encode_off_sym(offset: usize) -> (u8, u32, u32) {
+    let v = (offset - 1) as u32;
+    if v < 4 {
+        (v as u8, 0, 0)
+    } else {
+        let k = 31 - v.leading_zeros();
+        let eb = k - 1;
+        let msb2 = (v >> eb) & 1;
+        let sym = 4 + ((k - 2) << 1) + msb2;
+        let raw = v & ((1u32 << eb) - 1);
+        (sym as u8, eb, raw)
+    }
+}
 
 /// LZPC compression presets spanning the speed/ratio Pareto frontier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
-    /// Fastest preset: 14-bit 7-byte rolling-pair hash + 1 MiB window + log-bucket offsets + PIVCO-PH.
+    /// Fastest preset: 14-bit 7-byte pipelined hash + 38-sym refined log-offsets + PIVCO-PH.
     Turbo,
-    /// Balanced fast preset: 14-bit 5-byte rolling-pair hash + free retained-cand lazy + log-bucket offsets + PIVCO-PH.
+    /// Balanced fast preset: 14-bit 5-byte pipelined hash + lazy-1 + 38-sym refined log-offsets + PIVCO-PH.
     Fast,
     /// High-ratio fast-decode preset: Kraken-FastOpt with PIVCO.
     Balanced,
@@ -304,9 +314,8 @@ fn decode_stream_borrow_or_into<'a>(
     }
 }
 
-/// Fast 4x-unrolled branchless log-bucket offset unpacker with `k == 20` (`rep0`) resolution.
-/// Returns `max_off` (largest offset in the chunk) so the caller can hoist ALL offset bounds checks
-/// when `max_off <= out_base`!
+/// Fast single-pass-validated, 4x-unrolled log-bucket offset unpacker with `rep0`/`rep1` resolution.
+/// Returns `max_off` so the caller can hoist ALL offset bounds checks when `max_off <= out_base`.
 #[inline]
 fn unpack_log_offsets(
     off_log: &[u8],
@@ -322,16 +331,14 @@ fn unpack_log_offsets(
         return Err("lzpc truncated off_raw".into());
     }
 
-    // Validate symbols and total bit budget in one fast linear pass
-    let mut max_sym = 0u8;
+    // Single-pass validation + bit-budget sum
     let mut total_bits = 0usize;
+    let mut has_rep = false;
     for &b in off_log {
-        max_sym = max_sym.max(b);
-    }
-    if usize::from(max_sym) > MAX_LOG_SYM {
-        return Err("lzpc invalid off_log symbol".into());
-    }
-    for &b in off_log {
+        if usize::from(b) > MAX_LOG_SYM {
+            return Err("lzpc invalid off_log symbol".into());
+        }
+        has_rep |= b >= REP0_SYM;
         total_bits += usize::from(unsafe { *OFF_EBITS.get_unchecked(b as usize) });
     }
     if (total_bits >> 3) + 8 > off_raw.len() {
@@ -344,77 +351,152 @@ fn unpack_log_offsets(
     let log_ptr = off_log.as_ptr();
 
     let mut bit_pos = 0usize;
-    let mut rep0 = 1u32;
     let mut max_off = 0u32;
     let mut i = 0usize;
 
-    while i + 4 <= n {
-        unsafe {
-            let k0 = *log_ptr.add(i) as usize;
-            let k1 = *log_ptr.add(i + 1) as usize;
-            let k2 = *log_ptr.add(i + 2) as usize;
-            let k3 = *log_ptr.add(i + 3) as usize;
+    if !has_rep {
+        // Zero-dependency 4x-unrolled unpack (no rep0/rep1 serial chain!)
+        while i + 4 <= n {
+            unsafe {
+                let k0 = *log_ptr.add(i) as usize;
+                let k1 = *log_ptr.add(i + 1) as usize;
+                let k2 = *log_ptr.add(i + 2) as usize;
+                let k3 = *log_ptr.add(i + 3) as usize;
 
-            let eb0 = *OFF_EBITS.get_unchecked(k0) as usize;
-            let eb1 = *OFF_EBITS.get_unchecked(k1) as usize;
-            let eb2 = *OFF_EBITS.get_unchecked(k2) as usize;
-            let eb3 = *OFF_EBITS.get_unchecked(k3) as usize;
+                let eb0 = *OFF_EBITS.get_unchecked(k0) as usize;
+                let eb1 = *OFF_EBITS.get_unchecked(k1) as usize;
+                let eb2 = *OFF_EBITS.get_unchecked(k2) as usize;
+                let eb3 = *OFF_EBITS.get_unchecked(k3) as usize;
 
-            let bp0 = bit_pos;
-            let bp1 = bp0 + eb0;
-            let bp2 = bp1 + eb1;
-            let bp3 = bp2 + eb2;
-            bit_pos = bp3 + eb3;
+                let bp0 = bit_pos;
+                let bp1 = bp0 + eb0;
+                let bp2 = bp1 + eb1;
+                let bp3 = bp2 + eb2;
+                bit_pos = bp3 + eb3;
 
-            let w0 = raw_ptr.add(bp0 >> 3).cast::<u64>().read_unaligned().to_le();
-            let w1 = raw_ptr.add(bp1 >> 3).cast::<u64>().read_unaligned().to_le();
-            let w2 = raw_ptr.add(bp2 >> 3).cast::<u64>().read_unaligned().to_le();
-            let w3 = raw_ptr.add(bp3 >> 3).cast::<u64>().read_unaligned().to_le();
+                let w0 = raw_ptr.add(bp0 >> 3).cast::<u64>().read_unaligned().to_le();
+                let w1 = raw_ptr.add(bp1 >> 3).cast::<u64>().read_unaligned().to_le();
+                let w2 = raw_ptr.add(bp2 >> 3).cast::<u64>().read_unaligned().to_le();
+                let w3 = raw_ptr.add(bp3 >> 3).cast::<u64>().read_unaligned().to_le();
 
-            let r0 = ((w0 >> (bp0 & 7)) & *OFF_MASK.get_unchecked(k0)) as u32;
-            let r1 = ((w1 >> (bp1 & 7)) & *OFF_MASK.get_unchecked(k1)) as u32;
-            let r2 = ((w2 >> (bp2 & 7)) & *OFF_MASK.get_unchecked(k2)) as u32;
-            let r3 = ((w3 >> (bp3 & 7)) & *OFF_MASK.get_unchecked(k3)) as u32;
+                let o0 = *OFF_BASE.get_unchecked(k0)
+                    + (((w0 >> (bp0 & 7)) & *OFF_MASK.get_unchecked(k0)) as u32);
+                let o1 = *OFF_BASE.get_unchecked(k1)
+                    + (((w1 >> (bp1 & 7)) & *OFF_MASK.get_unchecked(k1)) as u32);
+                let o2 = *OFF_BASE.get_unchecked(k2)
+                    + (((w2 >> (bp2 & 7)) & *OFF_MASK.get_unchecked(k2)) as u32);
+                let o3 = *OFF_BASE.get_unchecked(k3)
+                    + (((w3 >> (bp3 & 7)) & *OFF_MASK.get_unchecked(k3)) as u32);
 
-            let b0 = *OFF_BASE.get_unchecked(k0);
-            let b1 = *OFF_BASE.get_unchecked(k1);
-            let b2 = *OFF_BASE.get_unchecked(k2);
-            let b3 = *OFF_BASE.get_unchecked(k3);
+                *dst_ptr.add(i) = o0;
+                *dst_ptr.add(i + 1) = o1;
+                *dst_ptr.add(i + 2) = o2;
+                *dst_ptr.add(i + 3) = o3;
 
-            // Branchless `csel` rep0 resolution (b == 0 iff k == REP0_SYM)!
-            let o0 = if b0 == 0 { rep0 } else { b0 | r0 };
-            rep0 = o0;
-            let o1 = if b1 == 0 { rep0 } else { b1 | r1 };
-            rep0 = o1;
-            let o2 = if b2 == 0 { rep0 } else { b2 | r2 };
-            rep0 = o2;
-            let o3 = if b3 == 0 { rep0 } else { b3 | r3 };
-            rep0 = o3;
-
-            *dst_ptr.add(i) = o0;
-            *dst_ptr.add(i + 1) = o1;
-            *dst_ptr.add(i + 2) = o2;
-            *dst_ptr.add(i + 3) = o3;
-
-            max_off = max_off.max(o0).max(o1).max(o2).max(o3);
+                max_off = max_off.max(o0).max(o1).max(o2).max(o3);
+            }
+            i += 4;
         }
-        i += 4;
-    }
-
-    while i < n {
-        unsafe {
-            let k = *log_ptr.add(i) as usize;
-            let eb = *OFF_EBITS.get_unchecked(k) as usize;
-            let w = raw_ptr.add(bit_pos >> 3).cast::<u64>().read_unaligned().to_le();
-            let r = ((w >> (bit_pos & 7)) & *OFF_MASK.get_unchecked(k)) as u32;
-            bit_pos += eb;
-            let b = *OFF_BASE.get_unchecked(k);
-            let o = if b == 0 { rep0 } else { b | r };
-            rep0 = o;
-            *dst_ptr.add(i) = o;
-            max_off = max_off.max(o);
+        while i < n {
+            unsafe {
+                let k = *log_ptr.add(i) as usize;
+                let eb = *OFF_EBITS.get_unchecked(k) as usize;
+                let w = raw_ptr.add(bit_pos >> 3).cast::<u64>().read_unaligned().to_le();
+                let o = *OFF_BASE.get_unchecked(k)
+                    + (((w >> (bit_pos & 7)) & *OFF_MASK.get_unchecked(k)) as u32);
+                bit_pos += eb;
+                *dst_ptr.add(i) = o;
+                max_off = max_off.max(o);
+            }
+            i += 1;
         }
-        i += 1;
+    } else {
+        let mut r0 = 1u32;
+        let mut r1 = 4u32;
+        while i + 4 <= n {
+            unsafe {
+                let k0 = *log_ptr.add(i) as usize;
+                let k1 = *log_ptr.add(i + 1) as usize;
+                let k2 = *log_ptr.add(i + 2) as usize;
+                let k3 = *log_ptr.add(i + 3) as usize;
+
+                let eb0 = *OFF_EBITS.get_unchecked(k0) as usize;
+                let eb1 = *OFF_EBITS.get_unchecked(k1) as usize;
+                let eb2 = *OFF_EBITS.get_unchecked(k2) as usize;
+                let eb3 = *OFF_EBITS.get_unchecked(k3) as usize;
+
+                let bp0 = bit_pos;
+                let bp1 = bp0 + eb0;
+                let bp2 = bp1 + eb1;
+                let bp3 = bp2 + eb2;
+                bit_pos = bp3 + eb3;
+
+                let w0 = raw_ptr.add(bp0 >> 3).cast::<u64>().read_unaligned().to_le();
+                let w1 = raw_ptr.add(bp1 >> 3).cast::<u64>().read_unaligned().to_le();
+                let w2 = raw_ptr.add(bp2 >> 3).cast::<u64>().read_unaligned().to_le();
+                let w3 = raw_ptr.add(bp3 >> 3).cast::<u64>().read_unaligned().to_le();
+
+                let raw_o0 = *OFF_BASE.get_unchecked(k0)
+                    + (((w0 >> (bp0 & 7)) & *OFF_MASK.get_unchecked(k0)) as u32);
+                let raw_o1 = *OFF_BASE.get_unchecked(k1)
+                    + (((w1 >> (bp1 & 7)) & *OFF_MASK.get_unchecked(k1)) as u32);
+                let raw_o2 = *OFF_BASE.get_unchecked(k2)
+                    + (((w2 >> (bp2 & 7)) & *OFF_MASK.get_unchecked(k2)) as u32);
+                let raw_o3 = *OFF_BASE.get_unchecked(k3)
+                    + (((w3 >> (bp3 & 7)) & *OFF_MASK.get_unchecked(k3)) as u32);
+
+                macro_rules! resolve_rep {
+                    ($k:expr, $ro:expr) => {{
+                        if $k < REP0_SYM as usize {
+                            r1 = r0;
+                            r0 = $ro;
+                            $ro
+                        } else if $k == REP0_SYM as usize {
+                            r0
+                        } else {
+                            core::mem::swap(&mut r0, &mut r1);
+                            r0
+                        }
+                    }};
+                }
+
+                let o0 = resolve_rep!(k0, raw_o0);
+                let o1 = resolve_rep!(k1, raw_o1);
+                let o2 = resolve_rep!(k2, raw_o2);
+                let o3 = resolve_rep!(k3, raw_o3);
+
+                *dst_ptr.add(i) = o0;
+                *dst_ptr.add(i + 1) = o1;
+                *dst_ptr.add(i + 2) = o2;
+                *dst_ptr.add(i + 3) = o3;
+
+                max_off = max_off.max(o0).max(o1).max(o2).max(o3);
+            }
+            i += 4;
+        }
+        while i < n {
+            unsafe {
+                let k = *log_ptr.add(i) as usize;
+                let eb = *OFF_EBITS.get_unchecked(k) as usize;
+                let w = raw_ptr.add(bit_pos >> 3).cast::<u64>().read_unaligned().to_le();
+                let ro = *OFF_BASE.get_unchecked(k)
+                    + (((w >> (bit_pos & 7)) & *OFF_MASK.get_unchecked(k)) as u32);
+                bit_pos += eb;
+                let o = if k < REP0_SYM as usize {
+                    r1 = r0;
+                    r0 = ro;
+                    ro
+                } else if k == REP0_SYM as usize {
+                    r0
+                } else {
+                    core::mem::swap(&mut r0, &mut r1);
+                    r0
+                };
+                *dst_ptr.add(i) = o;
+                max_off = max_off.max(o);
+            }
+            i += 1;
+        }
     }
 
     unsafe {
@@ -493,8 +575,11 @@ impl FastLogEncodeScratch {
     }
 }
 
-/// Zstd-inspired rolling adjacent-pair LZ77 parser emitting 21-symbol log-bucket offsets + bitpacked raw bits.
-fn parse_chunk_rolling<const USE_HASH7: bool>(
+/// Software-pipelined 1-probe-per-step LZ77 parser (Zstd `zstd_fast.c` inspired):
+/// - ZERO in-loop `rep0` L2 loads (only checks `rep0` once at `anchor + 1` after each match!).
+/// - Carries `next_h` across iterations to hide L1D hash-table load latency via OoO ILP!
+/// - Emits 38-symbol 1-bit-refined log-bucket offsets (`0..=35`, `36=rep0`, `37=rep1`).
+fn parse_chunk_pipelined_1w<const USE_HASH7: bool>(
     src: &[u8],
     chunk_start: usize,
     chunk_end: usize,
@@ -535,102 +620,98 @@ fn parse_chunk_rolling<const USE_HASH7: bool>(
         pos = 1;
     }
 
-    let mut rep0 = 1usize;
+    let mut r0 = 1usize;
+    let mut r1 = 4usize;
+    // Turbo (USE_HASH7): step starts at 1, accelerates at misses >> 4 (fast!)
+    // Fast (!USE_HASH7): step starts at 1, accelerates at misses >> 5
     let skip_shift = if USE_HASH7 { 4u32 } else { 5u32 };
 
-    while pos + 2 < limit {
-        let mut misses = 0usize;
+    while pos < limit {
         let mut m_pos = 0usize;
         let mut m_cand = 0usize;
         let mut m_len = 0usize;
 
-        while pos + 2 < limit {
-            let p0 = pos;
+        // Single fast rep0 check right at pos + 1 (ONCE per match, NEVER inside the miss loop!)
+        if pos + 1 < limit && r0 <= pos + 1 {
             let p1 = pos + 1;
-
-            let v0 = unsafe { core::ptr::read_unaligned(base.add(p0).cast::<u64>()) };
-            let v1 = unsafe { core::ptr::read_unaligned(base.add(p1).cast::<u64>()) };
-            let h0 = if USE_HASH7 { hash7(v0) } else { hash5(v0) };
-            let h1 = if USE_HASH7 { hash7(v1) } else { hash5(v1) };
-
-            let raw0 = unsafe { *ht.add(h0) };
-            let raw1 = unsafe { *ht.add(h1) };
-            unsafe {
-                *ht.add(h0) = epoch + p0 as u32;
-                *ht.add(h1) = epoch + p1 as u32;
+            let cr = p1 - r0;
+            if unsafe {
+                core::ptr::read_unaligned(base.add(cr).cast::<u32>())
+                    == core::ptr::read_unaligned(base.add(p1).cast::<u32>())
+            } {
+                m_pos = p1;
+                m_cand = cr;
+                m_len = 4 + unsafe { match_len_fast(base, cr + 4, p1 + 4, match_limit) };
             }
+        }
 
-            // 1. Fast rep0 check at p1 (1 compare, 0 raw offset bits!)
-            if rep0 <= p1 {
-                let cr = p1 - rep0;
-                if unsafe { core::ptr::read_unaligned(base.add(cr).cast::<u32>()) } == (v1 as u32) {
-                    m_pos = p1;
-                    m_cand = cr;
-                    m_len = 4 + unsafe { match_len_fast(base, cr + 4, p1 + 4, match_limit) };
-                    break;
-                }
-            }
+        if m_len == 0 {
+            let mut misses = 1usize << skip_shift;
+            let mut v_cur = unsafe { core::ptr::read_unaligned(base.add(pos).cast::<u64>()) };
+            let mut h_cur = if USE_HASH7 { hash7(v_cur) } else { hash5(v_cur) };
 
-            // 2. Check candidate at p0
-            if raw0 >= epoch {
-                let c0 = (raw0 as usize) - epoch_u;
-                let off0 = p0 - c0;
-                if off0 > 0
-                    && off0 <= MAX_OFFSET
-                    && unsafe { core::ptr::read_unaligned(base.add(c0).cast::<u32>()) }
-                        == (v0 as u32)
-                {
-                    let ml0 = 4 + unsafe { match_len_fast(base, c0 + 4, p0 + 4, match_limit) };
-                    let ok0 = ml0 >= 5 || off0 <= 65_535;
-                    if ok0 {
-                        m_pos = p0;
-                        m_cand = c0;
-                        m_len = ml0;
-                        // FREE lazy-1 using the ALREADY-LOADED `raw1`!
-                        if !USE_HASH7 && ml0 < 24 && raw1 >= epoch {
-                            let c1 = (raw1 as usize) - epoch_u;
-                            let off1 = p1 - c1;
-                            if off1 > 0
-                                && off1 <= MAX_OFFSET
-                                && unsafe { core::ptr::read_unaligned(base.add(c1).cast::<u32>()) }
-                                    == (v1 as u32)
-                            {
-                                let ml1 =
-                                    4 + unsafe { match_len_fast(base, c1 + 4, p1 + 4, match_limit) };
-                                if ml1 > ml0 + 1 {
-                                    m_pos = p1;
-                                    m_cand = c1;
-                                    m_len = ml1;
+            while pos < limit {
+                let raw = unsafe { *ht.add(h_cur) };
+                unsafe { *ht.add(h_cur) = epoch + pos as u32 };
+
+                let step = misses >> skip_shift;
+                let next_pos = pos + step;
+                // Software-pipelined preload of next position's word & hash BEFORE verifying `raw`!
+                let (v_next, h_next) = if next_pos < limit {
+                    let vn = unsafe { core::ptr::read_unaligned(base.add(next_pos).cast::<u64>()) };
+                    let hn = if USE_HASH7 { hash7(vn) } else { hash5(vn) };
+                    (vn, hn)
+                } else {
+                    (0u64, 0usize)
+                };
+
+                if raw >= epoch {
+                    let c = (raw as usize) - epoch_u;
+                    let off = pos - c;
+                    if off > 0
+                        && off <= MAX_OFFSET
+                        && unsafe { core::ptr::read_unaligned(base.add(c).cast::<u32>()) }
+                            == (v_cur as u32)
+                    {
+                        let ml = 4 + unsafe { match_len_fast(base, c + 4, pos + 4, match_limit) };
+                        if ml >= 5 || off <= 32_768 {
+                            m_pos = pos;
+                            m_cand = c;
+                            m_len = ml;
+                            // Fast lazy-1 in Fast mode when step == 1 and match is short (< 16)
+                            if !USE_HASH7 && ml < 16 && step == 1 && next_pos < limit {
+                                let raw1 = unsafe { *ht.add(h_next) };
+                                unsafe { *ht.add(h_next) = epoch + next_pos as u32 };
+                                if raw1 >= epoch {
+                                    let c1 = (raw1 as usize) - epoch_u;
+                                    let off1 = next_pos - c1;
+                                    if off1 > 0
+                                        && off1 <= MAX_OFFSET
+                                        && unsafe {
+                                            core::ptr::read_unaligned(base.add(c1).cast::<u32>())
+                                        } == (v_next as u32)
+                                    {
+                                        let ml1 = 4 + unsafe {
+                                            match_len_fast(base, c1 + 4, next_pos + 4, match_limit)
+                                        };
+                                        if ml1 > ml + 1 {
+                                            m_pos = next_pos;
+                                            m_cand = c1;
+                                            m_len = ml1;
+                                        }
+                                    }
                                 }
                             }
+                            break;
                         }
-                        break;
                     }
                 }
-            }
 
-            // 3. Check candidate at p1
-            if raw1 >= epoch {
-                let c1 = (raw1 as usize) - epoch_u;
-                let off1 = p1 - c1;
-                if off1 > 0
-                    && off1 <= MAX_OFFSET
-                    && unsafe { core::ptr::read_unaligned(base.add(c1).cast::<u32>()) }
-                        == (v1 as u32)
-                {
-                    let ml1 = 4 + unsafe { match_len_fast(base, c1 + 4, p1 + 4, match_limit) };
-                    let ok1 = ml1 >= 5 || off1 <= 65_535;
-                    if ok1 {
-                        m_pos = p1;
-                        m_cand = c1;
-                        m_len = ml1;
-                        break;
-                    }
-                }
+                misses += 1;
+                pos = next_pos;
+                v_cur = v_next;
+                h_cur = h_next;
             }
-
-            misses += 2;
-            pos += 2 + (misses >> skip_shift);
         }
 
         if m_len == 0 {
@@ -678,16 +759,18 @@ fn parse_chunk_rolling<const USE_HASH7: bool>(
 
         unsafe {
             *tok_base.add(n_tok) = (ll_code << 4) | ml_code;
-            if offset == rep0 {
+            if offset == r0 {
                 *olog_base.add(n_tok) = REP0_SYM;
+            } else if offset == r1 {
+                core::mem::swap(&mut r0, &mut r1);
+                *olog_base.add(n_tok) = REP1_SYM;
             } else {
-                rep0 = offset;
-                let o32 = offset as u32;
-                let k = 31 - o32.leading_zeros();
-                *olog_base.add(n_tok) = k as u8;
-                let raw = (o32 & ((1u32 << k) - 1)) as u64;
-                bit_acc |= raw << bit_cnt;
-                bit_cnt += k;
+                r1 = r0;
+                r0 = offset;
+                let (sym, eb, raw) = encode_off_sym(offset);
+                *olog_base.add(n_tok) = sym;
+                bit_acc |= (raw as u64) << bit_cnt;
+                bit_cnt += eb;
                 if bit_cnt >= 32 {
                     core::ptr::write_unaligned(
                         oraw_base.add(raw_bytes).cast::<u32>(),
@@ -720,7 +803,6 @@ fn parse_chunk_rolling<const USE_HASH7: bool>(
         n_lit += rem;
     }
 
-    // Flush remaining bit_acc + 8 bytes zero padding for safe unaligned u64 reads during unpack
     unsafe {
         if bit_cnt > 0 {
             let nbytes = (bit_cnt as usize).div_ceil(8);
@@ -761,9 +843,9 @@ fn encode_fast_log_chunk_into(
     }
 
     if fast_mode {
-        parse_chunk_rolling::<false>(src, chunk_start, chunk_end, epoch, s);
+        parse_chunk_pipelined_1w::<false>(src, chunk_start, chunk_end, epoch, s);
     } else {
-        parse_chunk_rolling::<true>(src, chunk_start, chunk_end, epoch, s);
+        parse_chunk_pipelined_1w::<true>(src, chunk_start, chunk_end, epoch, s);
     }
 
     if s.tokens.is_empty() || s.lits.len() > (block.len() * 63) / 64 {
@@ -842,9 +924,9 @@ impl FastLogDecodeScratch {
 }
 
 /// Core Phase-2 LZ execution loop, const-generic on `HOISTED_OFF_OK`:
-/// - When `HOISTED_OFF_OK == true` (`max_off <= out_base`): ZERO `off > cur_out` checks in the entire chunk!
-/// - ZXC-style 4-sequence batched hot loop: proves headroom ONCE per 4 sequences, preloads 4 tokens & 4 offsets,
-///   and handles inline escapes cleanly inside the batch!
+/// - Raw-pointer 1-seq tight loop with single 16B copy for `ll < 15 && ml <= 16` (`ml_code <= 12`).
+/// - Because `MAX_OFFSET = 262,143 < CHUNK_SIZE = 262,144`, `HOISTED_OFF_OK == true` on 100% of
+///   chunks 1..N (ZERO `off > cur_out` bounds checks in the entire chunk!).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn execute_fast_log_lz<const HOISTED_OFF_OK: bool>(
@@ -870,102 +952,73 @@ fn execute_fast_log_lz<const HOISTED_OFF_OK: bool>(
     let mut mle_i = 0usize;
     let mut i = 0usize;
 
-    // 4-sequence batched hot loop:
-    // Each fast-path sequence consumes <= 14 lits and writes <= 30 bytes (14 + 16), plus 16B wildcopy slack.
-    // So 4 sequences consume <= 56 lits (+16 slack = 72) and write <= 120 bytes (+16 slack = 136).
-    if block_end >= out_pos + 144 && lits_n >= lit_pos + 80 {
+    if block_end >= out_pos + 40 && lits_n >= lit_pos + 16 {
         unsafe {
             let mut dst_p = dst_ptr.add(out_pos);
-            let safe_dst_end = dst_ptr.add(block_end - 144);
+            let safe_dst_end = dst_ptr.add(block_end - 40);
             let mut lit_p = lit_ptr.add(lit_pos);
-            let safe_lit_end = lit_ptr.add(lits_n - 80);
+            let safe_lit_end = lit_ptr.add(lits_n - 16);
             let mut tok_p = tok_ptr;
-            let tok_end4 = tok_ptr.add(n_seqs & !3);
+            let tok_end = tok_ptr.add(n_seqs);
             let mut off_p = off_ptr;
 
-            while tok_p < tok_end4 && dst_p <= safe_dst_end && lit_p <= safe_lit_end {
-                let t4 = core::ptr::read_unaligned(tok_p.cast::<u32>());
-                tok_p = tok_p.add(4);
-                let o0 = *off_p as usize;
-                let o1 = *off_p.add(1) as usize;
-                let o2 = *off_p.add(2) as usize;
-                let o3 = *off_p.add(3) as usize;
-                off_p = off_p.add(4);
+            while tok_p < tok_end && dst_p <= safe_dst_end && lit_p <= safe_lit_end {
+                let tok = *tok_p;
+                tok_p = tok_p.add(1);
+                let ll_code = (tok >> 4) as usize;
+                let ml_code = (tok & 0x0F) as usize;
+                let off = *off_p as usize;
+                off_p = off_p.add(1);
 
-                let mut w = t4;
-                let offs = [o0, o1, o2, o3];
-                let mut broke = false;
+                if ll_code < 15 && ml_code <= 12 {
+                    let lv = core::ptr::read_unaligned(lit_p.cast::<[u8; 16]>());
+                    core::ptr::write_unaligned(dst_p.cast::<[u8; 16]>(), lv);
+                    lit_p = lit_p.add(ll_code);
+                    dst_p = dst_p.add(ll_code);
 
-                for k in 0..4 {
-                    let tok = (w & 0xFF) as u8;
-                    w >>= 8;
-                    let ll_code = (tok >> 4) as usize;
-                    let ml_code = (tok & 0x0F) as usize;
-                    let off = *offs.get_unchecked(k);
-
-                    if ll_code < 15 && ml_code <= 12 {
-                        let lv = core::ptr::read_unaligned(lit_p.cast::<[u8; 16]>());
-                        core::ptr::write_unaligned(dst_p.cast::<[u8; 16]>(), lv);
-                        lit_p = lit_p.add(ll_code);
-                        dst_p = dst_p.add(ll_code);
-
-                        if !HOISTED_OFF_OK {
-                            let cur_out = dst_p.offset_from(dst_ptr) as usize;
-                            if off == 0 || off > cur_out {
-                                return Err("lzpc match offset OOB".into());
-                            }
-                        }
-                        let ml = 4 + ml_code;
-                        if off >= 16 {
-                            let m0 = core::ptr::read_unaligned(dst_p.sub(off).cast::<[u8; 16]>());
-                            core::ptr::write_unaligned(dst_p.cast::<[u8; 16]>(), m0);
-                        } else {
-                            copy_match_simd(dst_p, off, ml);
-                        }
-                        dst_p = dst_p.add(ml);
-                    } else {
-                        // Inline escape inside the batch!
-                        let cur_lit = lit_p.offset_from(lit_ptr) as usize;
+                    if !HOISTED_OFF_OK {
                         let cur_out = dst_p.offset_from(dst_ptr) as usize;
-                        let ll = if ll_code < 15 {
-                            ll_code
-                        } else {
-                            15 + read_varlen(ll_ex, &mut lle_i)?
-                        };
-                        if ll > 0 {
-                            if cur_lit + ll > lits_n || cur_out + ll > block_end {
-                                return Err("lzpc lit OOB".into());
-                            }
-                            wildcopy_16(dst_p, lit_p, ll);
-                            lit_p = lit_p.add(ll);
-                            dst_p = dst_p.add(ll);
-                        }
-                        let ml = if ml_code < 15 {
-                            4 + ml_code
-                        } else {
-                            19 + read_varlen(ml_ex, &mut mle_i)?
-                        };
-                        let cur_out2 = dst_p.offset_from(dst_ptr) as usize;
-                        if (!HOISTED_OFF_OK && (off == 0 || off > cur_out2))
-                            || cur_out2 + ml > block_end
-                        {
-                            return Err("lzpc match OOB".into());
-                        }
-                        copy_match_simd(dst_p, off, ml);
-                        dst_p = dst_p.add(ml);
-
-                        // Re-verify remaining headroom before continuing the remaining items of this batch
-                        if dst_p > safe_dst_end || lit_p > safe_lit_end {
-                            tok_p = tok_p.sub(3 - k);
-                            off_p = off_p.sub(3 - k);
-                            broke = true;
-                            break;
+                        if off == 0 || off > cur_out {
+                            return Err("lzpc match offset OOB".into());
                         }
                     }
+                    let ml = 4 + ml_code;
+                    if off >= 16 {
+                        let m0 = core::ptr::read_unaligned(dst_p.sub(off).cast::<[u8; 16]>());
+                        core::ptr::write_unaligned(dst_p.cast::<[u8; 16]>(), m0);
+                    } else {
+                        copy_match_simd(dst_p, off, ml);
+                    }
+                    dst_p = dst_p.add(ml);
+                    continue;
                 }
-                if broke {
-                    break;
+
+                let cur_lit = lit_p.offset_from(lit_ptr) as usize;
+                let cur_out = dst_p.offset_from(dst_ptr) as usize;
+                let ll = if ll_code < 15 {
+                    ll_code
+                } else {
+                    15 + read_varlen(ll_ex, &mut lle_i)?
+                };
+                if ll > 0 {
+                    if cur_lit + ll > lits_n || cur_out + ll > block_end {
+                        return Err("lzpc lit OOB".into());
+                    }
+                    wildcopy_16(dst_p, lit_p, ll);
+                    lit_p = lit_p.add(ll);
+                    dst_p = dst_p.add(ll);
                 }
+                let ml = if ml_code < 15 {
+                    4 + ml_code
+                } else {
+                    19 + read_varlen(ml_ex, &mut mle_i)?
+                };
+                let cur_out2 = dst_p.offset_from(dst_ptr) as usize;
+                if (!HOISTED_OFF_OK && (off == 0 || off > cur_out2)) || cur_out2 + ml > block_end {
+                    return Err("lzpc match OOB".into());
+                }
+                copy_match_simd(dst_p, off, ml);
+                dst_p = dst_p.add(ml);
             }
 
             out_pos = dst_p.offset_from(dst_ptr) as usize;
@@ -1228,7 +1281,7 @@ impl Encoder {
         dst.extend_from_slice(&(src.len() as u64).to_le_bytes());
         match level {
             Level::Turbo | Level::Fast => {
-                dst.push(MODE_FAST_LOG);
+                dst.push(MODE_FAST_LOG2);
                 let fast_mode = level == Level::Fast;
                 let epoch = self.fast_log.begin_frame(src.len());
                 let mut pos = 0usize;
@@ -1300,7 +1353,7 @@ impl Decoder {
         let mode = src[12];
         let payload = &src[13..];
         match mode {
-            MODE_FAST_LOG => decompress_fast_log_into(payload, orig_len, dst, &mut self.fast_log),
+            MODE_FAST_LOG2 => decompress_fast_log_into(payload, orig_len, dst, &mut self.fast_log),
             MODE_KRAKEN => {
                 let n = kraken_lz::decompress_into_with_scratch(payload, dst, &mut self.kraken)?;
                 if n != orig_len {
@@ -1354,9 +1407,9 @@ pub fn profile_stages(src: &[u8], fast_mode: bool) -> (f64, f64, f64, f64, f64) 
             let end = (pos + CHUNK_SIZE).min(src.len());
             let t0 = Instant::now();
             if fast_mode {
-                parse_chunk_rolling::<false>(src, pos, end, epoch, &mut es);
+                parse_chunk_pipelined_1w::<false>(src, pos, end, epoch, &mut es);
             } else {
-                parse_chunk_rolling::<true>(src, pos, end, epoch, &mut es);
+                parse_chunk_pipelined_1w::<true>(src, pos, end, epoch, &mut es);
             }
             parse_s += t0.elapsed().as_secs_f64();
 
@@ -1465,7 +1518,7 @@ mod tests {
         let cn64 = enc.compress_into(&rep64k, &mut cbuf, Level::Fast);
         assert!(cn64 < 70_000, "expected 64K repeated page < 70 KB, got {cn64} B");
 
-        let bad = [b'L', b'Z', b'P', b'8', 100, 0, 0, 0, 0, 0, 0, 0, 1, 0x00, 50, 0, 0, 0];
+        let bad = [b'L', b'Z', b'P', b'9', 100, 0, 0, 0, 0, 0, 0, 0, 1, 0x00, 50, 0, 0, 0];
         assert!(dec.decompress_into(&bad, &mut dbuf).is_err());
         assert_eq!(dbuf.len(), 0);
     }
