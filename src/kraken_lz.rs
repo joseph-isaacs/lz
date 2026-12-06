@@ -2895,7 +2895,13 @@ fn encode_byte_stream(data: &[u8], allow_pha: bool) -> Vec<u8> {
         }
     }
 
-    let ph = pivco::compress_bytes(data, ByteOptions::ph()).expect("pivco ph encode");
+    let ph = pivco::compress_bytes(
+        data,
+        ByteOptions::ph()
+            .with_block_size(32_768)
+            .with_segment_blocks(0),
+    )
+    .expect("pivco ph encode");
     let (mut best_mode, mut best_wire) = if allow_pha && data.len() >= 1536 {
         let pha = pivco::compress_bytes(data, ByteOptions::pha()).expect("pivco pha encode");
         // In Dense/Beam4 mode, take strict smallest between PHA and PH!
@@ -4620,7 +4626,13 @@ fn encode_byte_stream_fast_into(
         }
     }
     out.push(1u8);
-    enc.compress_into(data, ByteOptions::ph().with_segment_blocks(0), out)
+    enc.compress_into(
+        data,
+        ByteOptions::ph()
+            .with_block_size(32_768)
+            .with_segment_blocks(0),
+        out,
+    )
         .expect("pivco ph compress_into");
     if out.len() >= data.len() + 1 {
         out.clear();
@@ -5261,13 +5273,9 @@ pub fn decompress_into_with_scratch(
     }
     let data_base = &src[table_end..];
 
-    let needed = total_orig + 32;
-    if dst.capacity() < needed {
-        dst.reserve(needed - dst.len());
-    }
-    #[allow(clippy::uninit_vec)]
-    unsafe {
-        dst.set_len(needed);
+    let needed = total_orig.checked_add(32).ok_or("kraken orig_len overflow")?;
+    if dst.len() < needed {
+        dst.resize(needed, 0);
     }
 
     let mut write_pos = 0usize;

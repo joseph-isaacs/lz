@@ -352,6 +352,47 @@ fn unpack_aligned_offsets_u32(
     let mut rep2 = 8u32;
     let mut max_off = 0u32;
 
+    if far_len == 0 {
+        for i in 0..n {
+            let hi = unsafe { *hi_ptr.add(i) };
+            let o = if hi < REP0_HI {
+                if lo_i >= lo_len {
+                    return Err("lzpc off_lo OOB".into());
+                }
+                let lo = unsafe { *lo_ptr.add(lo_i) };
+                lo_i += 1;
+                let v = 1 + (((hi as u32) << 8) | (lo as u32));
+                rep2 = rep1;
+                rep1 = rep0;
+                rep0 = v;
+                v
+            } else if hi == REP0_HI {
+                rep0
+            } else if hi == REP1_HI {
+                let v = rep1;
+                rep1 = rep0;
+                rep0 = v;
+                v
+            } else if hi == REP2_HI {
+                let v = rep2;
+                rep2 = rep1;
+                rep1 = rep0;
+                rep0 = v;
+                v
+            } else {
+                return Err("lzpc unexpected far marker".into());
+            };
+            unsafe {
+                *dst_ptr.add(i) = o;
+            }
+            max_off = max_off.max(o);
+        }
+        if lo_i != lo_len {
+            return Err("lzpc trailing offset bytes".into());
+        }
+        return Ok(max_off as usize);
+    }
+
     for i in 0..n {
         let hi = unsafe { *hi_ptr.add(i) };
         let o = if hi < REP0_HI {
@@ -1707,12 +1748,12 @@ fn execute_lz_u16_bytes(
         i += 1;
     }
 
-    // Phase B (ULTRA-HOT 2x-UNROLLED LOOP after 64 KiB): ZERO OFFSET BOUNDS CHECKS!
-    // 2 fast sequences consume <= 28 lits (+16 slack = 44) and write <= 64 bytes (+16 slack = 80).
-    if out_pos >= 65_536 && n_seqs - i >= 2 && block_end - out_pos >= 80 && lits_n - lit_pos >= 44 {
+    // Phase B (ULTRA-HOT 2x-UNROLLED SWAR LOOP after 64 KiB): ZERO OFFSET BOUNDS CHECKS!
+    // 2 fast sequences (ll <= 14, ml <= 18) consume <= 28 lits (+16 slack = 44) and write <= 64 + 32 = 96 B (reserve 112 B).
+    if out_pos >= 65_536 && n_seqs - i >= 2 && block_end - out_pos >= 112 && lits_n - lit_pos >= 44 {
         unsafe {
             let mut dst_p = dst_ptr.add(out_pos);
-            let safe_dst_end = dst_ptr.add(block_end - 80);
+            let safe_dst_end = dst_ptr.add(block_end - 112);
             let mut lit_p = lit_ptr.add(lit_pos);
             let safe_lit_end = lit_ptr.add(lits_n - 44);
             let mut tok_p = tok_ptr.add(i);
@@ -1730,7 +1771,8 @@ fn execute_lz_u16_bytes(
                 let ll1 = t1 >> 4;
                 let ml1 = t1 & 0x0F;
 
-                if ll0 < 15 && ml0 <= 12 && ll1 < 15 && ml1 <= 12 {
+                // SWAR check: true iff ALL 4 nibbles in t2 are < 15 (ll <= 14, ml <= 18)!
+                if (t2 & (t2 >> 1) & (t2 >> 2) & (t2 >> 3) & 0x1111) == 0 {
                     // Sequence 0
                     copy16_fast(dst_p, lit_p);
                     lit_p = lit_p.add(ll0);
@@ -1738,7 +1780,11 @@ fn execute_lz_u16_bytes(
                     let off0 = 1 + (o2 & 0xFFFF) as usize;
                     let mlen0 = 4 + ml0;
                     if off0 >= 16 {
-                        copy16_fast(dst_p, dst_p.sub(off0));
+                        let msrc = dst_p.sub(off0);
+                        copy16_fast(dst_p, msrc);
+                        if mlen0 > 16 {
+                            copy16_fast(dst_p.add(16), msrc.add(16));
+                        }
                     } else {
                         copy_match_overlap_cold(dst_p, off0, mlen0, 64);
                     }
@@ -1751,7 +1797,11 @@ fn execute_lz_u16_bytes(
                     let off1 = 1 + (o2 >> 16) as usize;
                     let mlen1 = 4 + ml1;
                     if off1 >= 16 {
-                        copy16_fast(dst_p, dst_p.sub(off1));
+                        let msrc = dst_p.sub(off1);
+                        copy16_fast(dst_p, msrc);
+                        if mlen1 > 16 {
+                            copy16_fast(dst_p.add(16), msrc.add(16));
+                        }
                     } else {
                         copy_match_overlap_cold(dst_p, off1, mlen1, 64);
                     }
@@ -1887,10 +1937,10 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
     let mut mle_i = 0usize;
     let mut i = 0usize;
 
-    if HOISTED_OFF_OK && n_seqs >= 2 && block_end - out_pos >= 80 && lits_n - lit_pos >= 44 {
+    if HOISTED_OFF_OK && n_seqs >= 2 && block_end - out_pos >= 112 && lits_n - lit_pos >= 44 {
         unsafe {
             let mut dst_p = dst_ptr.add(out_pos);
-            let safe_dst_end = dst_ptr.add(block_end - 80);
+            let safe_dst_end = dst_ptr.add(block_end - 112);
             let mut lit_p = lit_ptr.add(lit_pos);
             let safe_lit_end = lit_ptr.add(lits_n - 44);
             let mut tok_p = tok_ptr;
@@ -1906,7 +1956,7 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
                 let ll1 = t1 >> 4;
                 let ml1 = t1 & 0x0F;
 
-                if ll0 < 15 && ml0 <= 12 && ll1 < 15 && ml1 <= 12 {
+                if (t2 & (t2 >> 1) & (t2 >> 2) & (t2 >> 3) & 0x1111) == 0 {
                     let off0 = *off_p as usize;
                     let off1 = *off_p.add(1) as usize;
 
@@ -1915,7 +1965,11 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
                     dst_p = dst_p.add(ll0);
                     let mlen0 = 4 + ml0;
                     if off0 >= 16 {
-                        copy16_fast(dst_p, dst_p.sub(off0));
+                        let msrc = dst_p.sub(off0);
+                        copy16_fast(dst_p, msrc);
+                        if mlen0 > 16 {
+                            copy16_fast(dst_p.add(16), msrc.add(16));
+                        }
                     } else {
                         copy_match_overlap_cold(dst_p, off0, mlen0, 64);
                     }
@@ -1926,7 +1980,11 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
                     dst_p = dst_p.add(ll1);
                     let mlen1 = 4 + ml1;
                     if off1 >= 16 {
-                        copy16_fast(dst_p, dst_p.sub(off1));
+                        let msrc = dst_p.sub(off1);
+                        copy16_fast(dst_p, msrc);
+                        if mlen1 > 16 {
+                            copy16_fast(dst_p.add(16), msrc.add(16));
+                        }
                     } else {
                         copy_match_overlap_cold(dst_p, off1, mlen1, 64);
                     }
