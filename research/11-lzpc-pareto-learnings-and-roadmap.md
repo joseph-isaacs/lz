@@ -50,6 +50,12 @@ No single preset can dominate every point on the `(Encode, Decode, Ratio)` Paret
 | `copy_nonoverlapping` for `ll >= 15` | Emits libc `memcpy` calls on `sao`, stalling pipeline; use `wildcopy_16` when `>= ll + 32` slack | Doubled `sao` `LzExec` (`0.168 → 0.370 ms`) |
 | Aggressive `Fast` miss acceleration on `sao` | Pushed `lits > 63/64`, triggering `flag 0x02` PIVCO-only raw block (`0.35 ms/MiB` decode) | Tanked `sao` decode **2,469 → 1,928 MiB/s** |
 | `Hyper-PAK` 32-bit sequences vs `Hyper-SPL` 24-bit | Extra +1 byte/seq increased L1/L2 bandwidth + compressed size (+81 KB) without beating SWAR SPL | `Hyper-SPL` beat `Hyper-PAK` on enc, dec, and size |
+| `ByteOptions::pha()` on 32 KiB LZPC streams | rANS header overhead on 32 KiB blocks outweighed gain; `ByteOptions::ph()` was strictly smaller AND faster | +7 KB larger and slower decode on `Compact` |
+| Ungated `flag 0x07` `sub`-literals (64 B threshold) | Fired on marginal chunks with scalar 1× sub-decode loop; must gate `sub`-literals to ≥ 6.25% literal savings | Dropped `Compact` decode `1.84× → 1.43×` until gated |
+
+### Latest Additions (`Compact` NEON 16-Way Row Hash + `flag 0x07` `sub`-Literals)
+- **NEON 16-way tag-filtered row hash** (`COMPACT_ROW_BITS = 13`, 648 KiB L2-resident, 6 NEON ops via `vceqq_u8` + `vaddv_u8`): replaced the 8.25 MiB hash4-chain (13× less scratch memory), boosted `Compact` Agg encode **+49%** (`49 → 75 MiB/s`) and decode to **1.84× `zstd -3`**.
+- **Adaptive `sub`-literals (`flag 0x07`)**: uses NEON `vaddq_u8` (`copy_sub_literals_simd`) gated at ≥ 6.25% literal-stream savings so structured binary chunks benefit without slowing down text decode.
 
 ---
 

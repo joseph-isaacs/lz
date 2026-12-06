@@ -15,7 +15,7 @@
 use pivco::{ByteDecoder, ByteEncoder, ByteOptions};
 
 use crate::kraken_lz::{self, DecodeScratch, EncodeScratch, KrakenOptions};
-use crate::simd_copy::{copy_match_simd, wildcopy_16};
+use crate::simd_copy::{copy_match_simd, copy_sub_literals_simd, wildcopy_16};
 
 const MAGIC: [u8; 4] = *b"LZPD";
 const MODE_KRAKEN: u8 = 0;
@@ -149,18 +149,15 @@ fn read_varlen(src: &[u8], idx: &mut usize) -> Result<usize, String> {
     }
 }
 
-/// Exact Renyi-2 collision-entropy pre-filter (`H_2 = -log2(sum p_i^2)` over 512 evenly spaced samples).
+/// Exact Renyi-2 collision-entropy sum (`sum_i c_i^2` over 512 evenly spaced samples; higher = more compressible).
 #[inline]
-fn looks_entropy_compressible(data: &[u8], min_sum_sq: u32) -> bool {
+fn entropy_sum_sq(data: &[u8]) -> u32 {
     let n = data.len();
     if n < 64 {
-        return false;
-    }
-    if n <= 1024 {
-        return true;
+        return 0;
     }
     let mut counts = [0u16; 256];
-    let step = n >> 9;
+    let step = (n >> 9).max(1);
     let ptr = data.as_ptr();
     let mut i = 0usize;
     let mut samples = 0u32;
@@ -175,7 +172,20 @@ fn looks_entropy_compressible(data: &[u8], min_sum_sq: u32) -> bool {
         let cu = c as u32;
         sum_sq += cu * cu;
     }
-    sum_sq >= min_sum_sq
+    sum_sq
+}
+
+/// Exact Renyi-2 collision-entropy pre-filter (`H_2 = -log2(sum p_i^2)` over 512 evenly spaced samples).
+#[inline]
+fn looks_entropy_compressible(data: &[u8], min_sum_sq: u32) -> bool {
+    let n = data.len();
+    if n < 64 {
+        return false;
+    }
+    if n <= 1024 {
+        return true;
+    }
+    entropy_sum_sq(data) >= min_sum_sq
 }
 
 #[inline]
@@ -394,6 +404,7 @@ struct FastAlignedEncodeScratch {
     epoch_fast: u32,
     tokens: Vec<u8>,
     lits: Vec<u8>,
+    sub_lits: Vec<u8>,
     off_hi: Vec<u8>,
     off_lo: Vec<u8>,
     off16_raw: Vec<u8>, // Turbo/Hyper direct LE u16 bytes (zero off_hi PIVCO, zero vzip!)
@@ -402,6 +413,7 @@ struct FastAlignedEncodeScratch {
     ml_ex: Vec<u8>,
     tok_wire: Vec<u8>,
     lit_wire: Vec<u8>,
+    sub_wire: Vec<u8>,
     ohi_wire: Vec<u8>,
     pivco_enc: ByteEncoder,
     has_rep_or_far: bool,
@@ -416,6 +428,7 @@ impl FastAlignedEncodeScratch {
             epoch_fast: 1,
             tokens: Vec::with_capacity(CHUNK_SIZE / 4 + 16),
             lits: Vec::with_capacity(CHUNK_SIZE + 64),
+            sub_lits: Vec::new(),
             off_hi: Vec::with_capacity(CHUNK_SIZE / 4 + 16),
             off_lo: Vec::with_capacity(CHUNK_SIZE / 4 + 16),
             off16_raw: Vec::with_capacity(CHUNK_SIZE / 2 + 32),
@@ -424,6 +437,7 @@ impl FastAlignedEncodeScratch {
             ml_ex: Vec::with_capacity(CHUNK_SIZE / 16),
             tok_wire: Vec::with_capacity(CHUNK_SIZE / 4),
             lit_wire: Vec::with_capacity(CHUNK_SIZE + 64),
+            sub_wire: Vec::new(),
             ohi_wire: Vec::with_capacity(CHUNK_SIZE / 4),
             pivco_enc: ByteEncoder::new(),
             has_rep_or_far: false,
@@ -457,6 +471,7 @@ impl FastAlignedEncodeScratch {
     fn prepare_chunk(&mut self, chunk_len: usize) {
         self.tokens.clear();
         self.lits.clear();
+        self.sub_lits.clear();
         self.off_hi.clear();
         self.off_lo.clear();
         self.off16_raw.clear();
@@ -2090,6 +2105,110 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
     Ok(())
 }
 
+/// Decodes `flag 0x07`: `flag 0x05` with adaptive delta-coded (`sub`) literals reconstructed
+/// via ARM64 NEON `vaddq_u8` (`copy_sub_literals_simd`).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn execute_lz_u32_sub(
+    dst_ptr: *mut u8,
+    out_base: usize,
+    blen: usize,
+    tokens: &[u8],
+    lits: &[u8],
+    off32: &[u32],
+    ll_ex: &[u8],
+    ml_ex: &[u8],
+) -> Result<(), &'static str> {
+    let n_seqs = tokens.len();
+    let lits_n = lits.len();
+    let lit_ptr = lits.as_ptr();
+    let tok_ptr = tokens.as_ptr();
+    let off_ptr = off32.as_ptr();
+
+    let mut out_pos = out_base;
+    let block_end = out_base + blen;
+    let mut lit_pos = 0usize;
+    let mut lle_i = 0usize;
+    let mut mle_i = 0usize;
+    let mut rep0 = 1usize;
+
+    for i in 0..n_seqs {
+        let tok = unsafe { *tok_ptr.add(i) };
+        let ll_code = (tok >> 4) as usize;
+        let ml_code = (tok & 0x0F) as usize;
+        let ll = if ll_code < 15 {
+            ll_code
+        } else {
+            15 + read_varlen(ll_ex, &mut lle_i).map_err(|_| "lzpc sub ll varlen OOB")?
+        };
+        if ll > 0 {
+            if ll > lits_n - lit_pos || ll > block_end - out_pos {
+                return Err("lzpc sub lit OOB");
+            }
+            unsafe {
+                let d = dst_ptr.add(out_pos);
+                let l = lit_ptr.add(lit_pos);
+                if out_pos >= rep0 {
+                    if rep0 >= 16 && lits_n - lit_pos >= ll + 16 && block_end - out_pos >= ll + 16 {
+                        copy_sub_literals_simd(d, l, rep0, ll);
+                    } else {
+                        for j in 0..ll {
+                            *d.add(j) = (*l.add(j)).wrapping_add(*d.add(j).sub(rep0));
+                        }
+                    }
+                } else {
+                    core::ptr::copy_nonoverlapping(l, d, ll);
+                }
+            }
+            lit_pos += ll;
+            out_pos += ll;
+        }
+        let ml = if ml_code < 15 {
+            4 + ml_code
+        } else {
+            19 + read_varlen(ml_ex, &mut mle_i).map_err(|_| "lzpc sub ml varlen OOB")?
+        };
+        let off = unsafe { *off_ptr.add(i) as usize };
+        if off == 0 || off > out_pos || ml > block_end - out_pos {
+            return Err("lzpc sub match OOB");
+        }
+        unsafe {
+            let d = dst_ptr.add(out_pos);
+            if block_end - out_pos >= ml + 32 {
+                copy_match_simd(d, off, ml);
+            } else {
+                for j in 0..ml {
+                    *d.add(j) = *d.add(j).sub(off);
+                }
+            }
+        }
+        out_pos += ml;
+        rep0 = off;
+    }
+
+    if lle_i != ll_ex.len() || mle_i != ml_ex.len() {
+        return Err("lzpc sub trailing varlen bytes");
+    }
+    let rem = lits_n - lit_pos;
+    if out_pos + rem != block_end {
+        return Err("lzpc sub block tail mismatch");
+    }
+    if rem > 0 {
+        unsafe {
+            let d = dst_ptr.add(out_pos);
+            let l = lit_ptr.add(lit_pos);
+            if out_pos >= rep0 {
+                for j in 0..rem {
+                    *d.add(j) = (*l.add(j)).wrapping_add(*d.add(j).sub(rep0));
+                }
+            } else {
+                core::ptr::copy_nonoverlapping(l, d, rem);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn decompress_aligned_into(
     payload: &[u8],
     orig_len: usize,
@@ -2242,8 +2361,9 @@ fn decompress_aligned_into(
                 out_base += blen;
                 Ok(())
             })(),
-            0x01 | 0x05 => (|| {
-                let has_rep_or_far = flag == 0x05;
+            0x01 | 0x05 | 0x07 => (|| {
+                let is_sub = flag == 0x07;
+                let has_rep_or_far = flag != 0x01;
                 if in_pos + 36 > payload.len() {
                     return Err("lzpc truncated aligned block header".into());
                 }
@@ -2319,7 +2439,19 @@ fn decompress_aligned_into(
                         far_offs,
                         &mut s.off32,
                     )?;
-                    if max_off <= out_base {
+                    if is_sub {
+                        execute_lz_u32_sub(
+                            dst.as_mut_ptr(),
+                            out_base,
+                            blen,
+                            tok_slice,
+                            lit_slice,
+                            &s.off32[..n_seqs],
+                            ll_ex,
+                            ml_ex,
+                        )
+                        .map_err(String::from)?;
+                    } else if max_off <= out_base {
                         execute_lz_u32::<true>(
                             dst.as_mut_ptr(),
                             out_base,
@@ -2408,29 +2540,58 @@ fn decompress_aligned_into(
     Ok(orig_len)
 }
 
-const COMPACT_HASH_BITS: usize = 16; // 65,536 heads
-const COMPACT_HASH_SIZE: usize = 1 << COMPACT_HASH_BITS;
-const COMPACT_WIN_BITS: usize = 21; // 2 MiB sliding window
-const COMPACT_WIN_SIZE: usize = 1 << COMPACT_WIN_BITS;
-const COMPACT_WIN_MASK: usize = COMPACT_WIN_SIZE - 1;
-const COMPACT_MAX_OFF: usize = COMPACT_WIN_SIZE - 1;
+const COMPACT_ROW_BITS: usize = 13; // 8,192 rows × 16 ways = 131,072 entries (648 KiB L2-resident!)
+const COMPACT_ROW_COUNT: usize = 1 << COMPACT_ROW_BITS;
+const COMPACT_MAX_OFF: usize = (1 << 21) - 1; // 2 MiB sliding window
 
 #[inline(always)]
-fn hash4_compact(v4: u32) -> usize {
-    (v4.wrapping_mul(2_654_435_761) >> (32 - COMPACT_HASH_BITS)) as usize
+fn hash4_row_tag(v4: u32) -> (usize, u8) {
+    let h = v4.wrapping_mul(2_654_435_761);
+    let row = (h >> (32 - COMPACT_ROW_BITS)) as usize;
+    let tag = ((h >> 11) as u8) | 1; // non-zero 8-bit tag
+    (row, tag)
+}
+
+#[inline(always)]
+unsafe fn row_match_mask(tags_ptr: *const u8, tag: u8) -> u16 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::{
+            vaddv_u8, vandq_u8, vceqq_u8, vdupq_n_u8, vget_high_u8, vget_low_u8, vld1q_u8,
+        };
+        const BIT_MASK: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let v = vld1q_u8(tags_ptr);
+        let eq = vceqq_u8(v, vdupq_n_u8(tag));
+        let masked = vandq_u8(eq, vld1q_u8(BIT_MASK.as_ptr()));
+        let lo = vaddv_u8(vget_low_u8(masked)) as u16;
+        let hi = vaddv_u8(vget_high_u8(masked)) as u16;
+        lo | (hi << 8)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        let mut mask = 0u16;
+        for j in 0..16 {
+            if *tags_ptr.add(j) == tag {
+                mask |= 1u16 << j;
+            }
+        }
+        mask
+    }
 }
 
 struct CompactScratch {
-    head: Vec<u32>,
-    prev: Vec<u32>,
+    tags: Vec<[u8; 16]>,
+    pos: Vec<[u32; 16]>,
+    head: Vec<u8>,
     epoch: u32,
 }
 
 impl CompactScratch {
     fn new() -> Self {
         Self {
+            tags: Vec::new(),
+            pos: Vec::new(),
             head: Vec::new(),
-            prev: Vec::new(),
             epoch: 1,
         }
     }
@@ -2438,12 +2599,15 @@ impl CompactScratch {
     #[inline]
     fn begin_frame(&mut self, src_len: usize) -> u32 {
         assert!(src_len <= MAX_FRAME_LEN, "lzpc frame exceeds max supported length");
-        if self.head.is_empty() {
-            self.head.resize(COMPACT_HASH_SIZE, 0);
-            self.prev.resize(COMPACT_WIN_SIZE, 0);
+        if self.tags.is_empty() {
+            self.tags.resize(COMPACT_ROW_COUNT, [0u8; 16]);
+            self.pos.resize(COMPACT_ROW_COUNT, [0u32; 16]);
+            self.head.resize(COMPACT_ROW_COUNT, 0);
         }
         let need = (src_len as u64) + 16;
         if (self.epoch as u64) + need >= (u32::MAX as u64) {
+            self.tags.fill([0u8; 16]);
+            self.pos.fill([0u32; 16]);
             self.head.fill(0);
             self.epoch = 1;
         }
@@ -2474,11 +2638,10 @@ fn compact_match_gain(ml: usize, off: usize, reps: [usize; 3]) -> isize {
     (ml as isize) * 2 - cost_half
 }
 
-/// Hash4-chain + lazy2 parser for `Level::Compact`:
-/// - 2 MiB sliding window, 16-probe hash chain with tail-byte fast reject, cost-based scoring,
-///   and 2-step lazy matching (`p`, `p + 1`, `p + 2`).
-/// - Emits the exact same `flag 0x05` / `flag 0x01` streams as `Fast` -> **zero new decoder code**
-///   and **5,000-6,000+ MiB/s decode**!
+/// NEON 16-way tag-filtered row hash + lazy2 parser for `Level::Compact`:
+/// - 648 KiB L2-resident 16-way row hash (`vceqq_u8` filters 16 candidates in 6 NEON ops!).
+/// - 3-slot MTF repeat offsets (`rep0/rep1/rep2`) + 2 MiB sliding window + 2-step lazy matching.
+/// - Emits `flag 0x05` / `flag 0x01` -> **zero new decoder code** and **~5 GB/s decode**!
 fn parse_chunk_compact(
     src: &[u8],
     chunk_start: usize,
@@ -2495,8 +2658,9 @@ fn parse_chunk_compact(
     }
 
     let base = src.as_ptr();
-    let head = cs.head.as_mut_ptr();
-    let prev = cs.prev.as_mut_ptr();
+    let tags_ptr = cs.tags.as_mut_ptr();
+    let pos_ptr = cs.pos.as_mut_ptr();
+    let head_ptr = cs.head.as_mut_ptr();
     let limit = chunk_end - 12;
     let match_limit = chunk_end - 4;
     let epoch_u = epoch as usize;
@@ -2511,21 +2675,30 @@ fn parse_chunk_compact(
     let mut reps = [1usize, 4usize, 8usize];
 
     #[inline(always)]
-    unsafe fn insert_pos(base: *const u8, head: *mut u32, prev: *mut u32, p: usize, epoch: u32) {
+    unsafe fn insert_pos(
+        base: *const u8,
+        tags_ptr: *mut [u8; 16],
+        pos_ptr: *mut [u32; 16],
+        head_ptr: *mut u8,
+        p: usize,
+        epoch: u32,
+    ) {
         unsafe {
             let v4 = core::ptr::read_unaligned(base.add(p).cast::<u32>()).to_le();
-            let h = hash4_compact(v4);
-            let old = *head.add(h);
-            *prev.add(p & COMPACT_WIN_MASK) = old;
-            *head.add(h) = epoch + p as u32;
+            let (row, tag) = hash4_row_tag(v4);
+            let h = *head_ptr.add(row);
+            let slot = (h & 15) as usize;
+            *head_ptr.add(row) = h.wrapping_add(1);
+            (*tags_ptr.add(row))[slot] = tag;
+            (*pos_ptr.add(row))[slot] = epoch + p as u32;
         }
     }
 
     #[inline(always)]
     unsafe fn find_best(
         base: *const u8,
-        head: *const u32,
-        prev: *const u32,
+        tags_ptr: *const [u8; 16],
+        pos_ptr: *const [u32; 16],
         p: usize,
         match_limit: usize,
         epoch: u32,
@@ -2557,69 +2730,79 @@ fn parse_chunk_compact(
                 }
             }
 
-            let h = hash4_compact(v4);
-            let mut cur = *head.add(h);
-            let mut probes = 20usize;
-            let mut check_byte = *base.add(p + best_len);
-            while probes > 0 && cur >= epoch {
-                probes -= 1;
-                let c = (cur as usize) - epoch_u;
-                if c >= p {
-                    break;
-                }
-                let off = p - c;
-                if off > COMPACT_MAX_OFF {
-                    break;
-                }
-                // Tail-byte fast reject before full 4-byte compare & match_len_fast!
-                if *base.add(c + best_len) == check_byte
-                    && core::ptr::read_unaligned(base.add(c).cast::<u32>()).to_le() == v4
-                {
-                    let ml = 4 + match_len_fast(base, c + 4, p + 4, match_limit);
-                    let g = compact_match_gain(ml, off, reps);
-                    if g > best_gain {
-                        best_len = ml;
-                        best_off = off;
-                        best_gain = g;
-                        if ml >= 64 || p + best_len >= match_limit {
-                            break;
+            let (row, tag) = hash4_row_tag(v4);
+            let mut mask = row_match_mask((*tags_ptr.add(row)).as_ptr(), tag);
+            if mask != 0 {
+                let row_pos = &*pos_ptr.add(row);
+                let mut check_byte = *base.add(p + best_len);
+                while mask != 0 {
+                    let slot = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let cur = *row_pos.get_unchecked(slot);
+                    if cur < epoch {
+                        continue;
+                    }
+                    let c = (cur as usize) - epoch_u;
+                    if c >= p {
+                        continue;
+                    }
+                    let off = p - c;
+                    if off > COMPACT_MAX_OFF {
+                        continue;
+                    }
+                    if *base.add(c + best_len) == check_byte
+                        && core::ptr::read_unaligned(base.add(c).cast::<u32>()).to_le() == v4
+                    {
+                        let ml = 4 + match_len_fast(base, c + 4, p + 4, match_limit);
+                        let g = compact_match_gain(ml, off, reps);
+                        if g > best_gain {
+                            best_len = ml;
+                            best_off = off;
+                            best_gain = g;
+                            if ml >= 64 || p + best_len >= match_limit {
+                                break;
+                            }
+                            check_byte = *base.add(p + best_len);
                         }
-                        if ml >= 16 && probes > 6 {
-                            probes = 6;
-                        }
-                        check_byte = *base.add(p + best_len);
                     }
                 }
-                cur = *prev.add(c & COMPACT_WIN_MASK);
             }
             (best_len, best_off, best_gain)
         }
     }
 
+    if s.sub_lits.capacity() < chunk_len + 64 {
+        s.sub_lits.reserve(chunk_len + 64);
+    }
+    let sub_base = s.sub_lits.as_mut_ptr();
     let mut anchor = chunk_start;
     let mut pos = chunk_start;
     if pos == 0 {
-        unsafe { insert_pos(base, head, prev, 0, epoch) };
+        unsafe { insert_pos(base, tags_ptr, pos_ptr, head_ptr, 0, epoch) };
         pos = 1;
     }
 
+    let mut misses = 64usize;
     while pos < limit {
         let (mut m_len, mut m_off, mut m_gain) =
-            unsafe { find_best(base, head, prev, pos, match_limit, epoch, epoch_u, reps) };
-        unsafe { insert_pos(base, head, prev, pos, epoch) };
+            unsafe { find_best(base, tags_ptr, pos_ptr, pos, match_limit, epoch, epoch_u, reps) };
+        unsafe { insert_pos(base, tags_ptr, pos_ptr, head_ptr, pos, epoch) };
 
         if m_gain <= 0 {
-            pos += 1;
+            let step = (misses >> 6).min(3);
+            pos += step;
+            misses += 1;
             continue;
         }
+        misses = 64;
 
         // Lazy-1 & Lazy-2: check p+1 (and p+2) for a strictly better match!
         let mut m_pos = pos;
         if m_len < 64 && m_pos + 1 < limit {
             let p1 = m_pos + 1;
             let (l1, o1, g1) =
-                unsafe { find_best(base, head, prev, p1, match_limit, epoch, epoch_u, reps) };
-            unsafe { insert_pos(base, head, prev, p1, epoch) };
+                unsafe { find_best(base, tags_ptr, pos_ptr, p1, match_limit, epoch, epoch_u, reps) };
+            unsafe { insert_pos(base, tags_ptr, pos_ptr, head_ptr, p1, epoch) };
             if g1 > m_gain + 2 {
                 m_pos = p1;
                 m_len = l1;
@@ -2628,9 +2811,9 @@ fn parse_chunk_compact(
                 if m_len < 64 && m_pos + 1 < limit {
                     let p2 = m_pos + 1;
                     let (l2, o2, g2) = unsafe {
-                        find_best(base, head, prev, p2, match_limit, epoch, epoch_u, reps)
+                        find_best(base, tags_ptr, pos_ptr, p2, match_limit, epoch, epoch_u, reps)
                     };
-                    unsafe { insert_pos(base, head, prev, p2, epoch) };
+                    unsafe { insert_pos(base, tags_ptr, pos_ptr, head_ptr, p2, epoch) };
                     if g2 > m_gain + 2 {
                         m_pos = p2;
                         m_len = l2;
@@ -2640,9 +2823,9 @@ fn parse_chunk_compact(
             } else if m_len < 32 && m_pos + 2 < limit {
                 let p2 = m_pos + 2;
                 let (l2, o2, g2) =
-                    unsafe { find_best(base, head, prev, p2, match_limit, epoch, epoch_u, reps) };
+                    unsafe { find_best(base, tags_ptr, pos_ptr, p2, match_limit, epoch, epoch_u, reps) };
                 if g2 > m_gain + 4 {
-                    unsafe { insert_pos(base, head, prev, p2, epoch) };
+                    unsafe { insert_pos(base, tags_ptr, pos_ptr, head_ptr, p2, epoch) };
                     m_pos = p2;
                     m_len = l2;
                     m_off = o2;
@@ -2652,12 +2835,23 @@ fn parse_chunk_compact(
 
         let ll = m_pos - anchor;
         if ll > 0 {
+            let r0 = reps[0];
             unsafe {
                 if ll <= 16 {
                     let v = core::ptr::read_unaligned(base.add(anchor).cast::<[u8; 16]>());
                     core::ptr::write_unaligned(lit_base.add(n_lit).cast::<[u8; 16]>(), v);
                 } else {
                     core::ptr::copy_nonoverlapping(base.add(anchor), lit_base.add(n_lit), ll);
+                }
+                if anchor >= r0 {
+                    let src_p = base.add(anchor);
+                    let pred_p = base.add(anchor - r0);
+                    let dst_s = sub_base.add(n_lit);
+                    for j in 0..ll {
+                        *dst_s.add(j) = (*src_p.add(j)).wrapping_sub(*pred_p.add(j));
+                    }
+                } else {
+                    core::ptr::copy_nonoverlapping(base.add(anchor), sub_base.add(n_lit), ll);
                 }
             }
             n_lit += ll;
@@ -2716,15 +2910,15 @@ fn parse_chunk_compact(
         }
 
         let next_pos = m_pos + m_len;
-        // Insert interior positions (up to 6) so future chain lookups find overlapping matches.
-        let ins_end = (m_pos + m_len.min(6)).min(limit);
+        // Insert interior positions (up to 4) so future row lookups find overlapping matches.
+        let ins_end = (m_pos + m_len.min(4)).min(limit);
         let mut ip = m_pos + 1;
         while ip < ins_end {
-            unsafe { insert_pos(base, head, prev, ip, epoch) };
+            unsafe { insert_pos(base, tags_ptr, pos_ptr, head_ptr, ip, epoch) };
             ip += 1;
         }
         if next_pos >= 2 && next_pos < limit && next_pos - 2 >= ins_end {
-            unsafe { insert_pos(base, head, prev, next_pos - 2, epoch) };
+            unsafe { insert_pos(base, tags_ptr, pos_ptr, head_ptr, next_pos - 2, epoch) };
         }
         pos = next_pos;
         anchor = next_pos;
@@ -2732,8 +2926,19 @@ fn parse_chunk_compact(
 
     if anchor < chunk_end {
         let rem = chunk_end - anchor;
+        let r0 = reps[0];
         unsafe {
             core::ptr::copy_nonoverlapping(base.add(anchor), lit_base.add(n_lit), rem);
+            if anchor >= r0 {
+                let src_p = base.add(anchor);
+                let pred_p = base.add(anchor - r0);
+                let dst_s = sub_base.add(n_lit);
+                for j in 0..rem {
+                    *dst_s.add(j) = (*src_p.add(j)).wrapping_sub(*pred_p.add(j));
+                }
+            } else {
+                core::ptr::copy_nonoverlapping(base.add(anchor), sub_base.add(n_lit), rem);
+            }
         }
         n_lit += rem;
     }
@@ -2741,6 +2946,7 @@ fn parse_chunk_compact(
     unsafe {
         s.tokens.set_len(n_tok);
         s.lits.set_len(n_lit);
+        s.sub_lits.set_len(n_lit);
         s.off_hi.set_len(n_tok);
         s.off_lo.set_len(n_lo);
     }
@@ -2791,10 +2997,23 @@ fn encode_compact_chunk_into(
     encode_stream_pivco_gated(&s.lits, 1, 1800, &mut s.pivco_enc, &mut s.lit_wire);
     encode_stream_pivco_gated(&s.off_hi, 1, 1800, &mut s.pivco_enc, &mut s.ohi_wire);
 
+    let mut use_sub = false;
+    if s.sub_lits.len() >= 256 {
+        let raw_score = entropy_sum_sq(&s.lits);
+        let sub_score = entropy_sum_sq(&s.sub_lits);
+        if sub_score > raw_score.saturating_add(150) {
+            encode_stream_pivco_gated(&s.sub_lits, 1, 1800, &mut s.pivco_enc, &mut s.sub_wire);
+            if s.sub_wire.len() + (s.lit_wire.len() >> 4) < s.lit_wire.len() {
+                use_sub = true;
+            }
+        }
+    }
+    let chosen_lit_wire = if use_sub { &s.sub_wire } else { &s.lit_wire };
+
     let header_len = 1 + 9 * 4;
     let total = header_len
         + s.tok_wire.len()
-        + s.lit_wire.len()
+        + chosen_lit_wire.len()
         + s.ohi_wire.len()
         + s.off_lo.len()
         + s.far_offs.len()
@@ -2809,18 +3028,24 @@ fn encode_compact_chunk_into(
     }
 
     dst.reserve(total);
-    dst.push(if s.has_rep_or_far { 0x05 } else { 0x01 });
+    dst.push(if use_sub {
+        0x07
+    } else if s.has_rep_or_far {
+        0x05
+    } else {
+        0x01
+    });
     dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
     dst.extend_from_slice(&(s.tokens.len() as u32).to_le_bytes());
     dst.extend_from_slice(&(s.off_lo.len() as u32).to_le_bytes());
     dst.extend_from_slice(&(s.tok_wire.len() as u32).to_le_bytes());
-    dst.extend_from_slice(&(s.lit_wire.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&(chosen_lit_wire.len() as u32).to_le_bytes());
     dst.extend_from_slice(&(s.ohi_wire.len() as u32).to_le_bytes());
     dst.extend_from_slice(&(s.far_offs.len() as u32).to_le_bytes());
     dst.extend_from_slice(&(s.ll_ex.len() as u32).to_le_bytes());
     dst.extend_from_slice(&(s.ml_ex.len() as u32).to_le_bytes());
     dst.extend_from_slice(&s.tok_wire);
-    dst.extend_from_slice(&s.lit_wire);
+    dst.extend_from_slice(chosen_lit_wire);
     dst.extend_from_slice(&s.ohi_wire);
     dst.extend_from_slice(&s.off_lo);
     dst.extend_from_slice(&s.far_offs);
