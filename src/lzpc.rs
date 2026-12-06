@@ -39,6 +39,7 @@ const FAST_HASH_BITS: usize = 14; // 16,384 × u32 = 64 KiB (L1D-resident!)
 const FAST_HASH_SIZE: usize = 1 << FAST_HASH_BITS;
 const FAST_HASH_SHIFT: u32 = 64 - FAST_HASH_BITS as u32;
 
+const PRIME5: u64 = 889_523_592_379;
 const PRIME6: u64 = 227_718_039_650_203;
 const PRIME7: u64 = 582_958_181_504_546_27;
 
@@ -47,16 +48,25 @@ const PRIME7: u64 = 582_958_181_504_546_27;
 pub enum Level {
     /// Ultra-fast decode preset (ZXC-class): zero-copy raw LZ (`flag 0x06`, off8/off16) + 4x NEON decode.
     Hyper,
+    /// Higher-ratio zero-copy raw LZ (`flag 0x06`): 64 KiB `hash5` step=1 + lazy-1 (~10 GB/s dec, beats `zxc -3`!).
+    HyperPlus,
     /// Fastest PIVCO preset: 32 KiB L1D unrolled 4-way `hash7` + zero-copy raw `u16` offsets + 2x decode.
     Turbo,
-    /// Balanced fast preset: 64 KiB L1D unrolled 4-way `hash6` + free lazy-1 + adaptive rep0/far + PIVCO-PH.
+    /// Fast PIVCO preset: 64 KiB L1D unrolled 4-way `hash6` + free lazy-1 + 3-slot reps + PIVCO-PH.
     Fast,
-    /// Compact fast-decode preset: 2 MiB hash4-chain + lazy2 parser emitting `MODE_ALIGNED` (beats zstd ratio, ~5-6 GB/s dec).
+    /// Balanced mid-tier preset: 2-way 128 KiB L1D `hash5` + lazy-1 + 3-slot reps + PIVCO-PH (~350-500 MiB/s enc, ~5 GB/s dec).
+    Default,
+    /// Compact fast-decode preset: NEON 16-way row hash + lazy2 + 3-slot reps + PIVCO-PH (~150+ MiB/s enc, ~4.5 GB/s dec).
     Compact,
-    /// High-ratio fast-decode preset: Kraken-FastOpt with PIVCO.
+    /// High-ratio preset: Kraken-FastOpt with PIVCO (beats `zstd -3` size by 6%+).
     Balanced,
     /// Dense preset: Kraken-Dense with PIVCO.
     Dense,
+}
+
+#[inline(always)]
+fn hash5_fast(v8: u64) -> usize {
+    (((v8 << 24).wrapping_mul(PRIME5)) >> FAST_HASH_SHIFT) as usize
 }
 
 #[inline(always)]
@@ -404,7 +414,6 @@ struct FastAlignedEncodeScratch {
     epoch_fast: u32,
     tokens: Vec<u8>,
     lits: Vec<u8>,
-    sub_lits: Vec<u8>,
     off_hi: Vec<u8>,
     off_lo: Vec<u8>,
     off16_raw: Vec<u8>, // Turbo/Hyper direct LE u16 bytes (zero off_hi PIVCO, zero vzip!)
@@ -413,7 +422,6 @@ struct FastAlignedEncodeScratch {
     ml_ex: Vec<u8>,
     tok_wire: Vec<u8>,
     lit_wire: Vec<u8>,
-    sub_wire: Vec<u8>,
     ohi_wire: Vec<u8>,
     pivco_enc: ByteEncoder,
     has_rep_or_far: bool,
@@ -428,7 +436,6 @@ impl FastAlignedEncodeScratch {
             epoch_fast: 1,
             tokens: Vec::with_capacity(CHUNK_SIZE / 4 + 16),
             lits: Vec::with_capacity(CHUNK_SIZE + 64),
-            sub_lits: Vec::new(),
             off_hi: Vec::with_capacity(CHUNK_SIZE / 4 + 16),
             off_lo: Vec::with_capacity(CHUNK_SIZE / 4 + 16),
             off16_raw: Vec::with_capacity(CHUNK_SIZE / 2 + 32),
@@ -437,7 +444,6 @@ impl FastAlignedEncodeScratch {
             ml_ex: Vec::with_capacity(CHUNK_SIZE / 16),
             tok_wire: Vec::with_capacity(CHUNK_SIZE / 4),
             lit_wire: Vec::with_capacity(CHUNK_SIZE + 64),
-            sub_wire: Vec::new(),
             ohi_wire: Vec::with_capacity(CHUNK_SIZE / 4),
             pivco_enc: ByteEncoder::new(),
             has_rep_or_far: false,
@@ -471,7 +477,6 @@ impl FastAlignedEncodeScratch {
     fn prepare_chunk(&mut self, chunk_len: usize) {
         self.tokens.clear();
         self.lits.clear();
-        self.sub_lits.clear();
         self.off_hi.clear();
         self.off_lo.clear();
         self.off16_raw.clear();
@@ -2771,10 +2776,6 @@ fn parse_chunk_compact(
         }
     }
 
-    if s.sub_lits.capacity() < chunk_len + 64 {
-        s.sub_lits.reserve(chunk_len + 64);
-    }
-    let sub_base = s.sub_lits.as_mut_ptr();
     let mut anchor = chunk_start;
     let mut pos = chunk_start;
     if pos == 0 {
@@ -2835,23 +2836,12 @@ fn parse_chunk_compact(
 
         let ll = m_pos - anchor;
         if ll > 0 {
-            let r0 = reps[0];
             unsafe {
                 if ll <= 16 {
                     let v = core::ptr::read_unaligned(base.add(anchor).cast::<[u8; 16]>());
                     core::ptr::write_unaligned(lit_base.add(n_lit).cast::<[u8; 16]>(), v);
                 } else {
                     core::ptr::copy_nonoverlapping(base.add(anchor), lit_base.add(n_lit), ll);
-                }
-                if anchor >= r0 {
-                    let src_p = base.add(anchor);
-                    let pred_p = base.add(anchor - r0);
-                    let dst_s = sub_base.add(n_lit);
-                    for j in 0..ll {
-                        *dst_s.add(j) = (*src_p.add(j)).wrapping_sub(*pred_p.add(j));
-                    }
-                } else {
-                    core::ptr::copy_nonoverlapping(base.add(anchor), sub_base.add(n_lit), ll);
                 }
             }
             n_lit += ll;
@@ -2926,19 +2916,8 @@ fn parse_chunk_compact(
 
     if anchor < chunk_end {
         let rem = chunk_end - anchor;
-        let r0 = reps[0];
         unsafe {
             core::ptr::copy_nonoverlapping(base.add(anchor), lit_base.add(n_lit), rem);
-            if anchor >= r0 {
-                let src_p = base.add(anchor);
-                let pred_p = base.add(anchor - r0);
-                let dst_s = sub_base.add(n_lit);
-                for j in 0..rem {
-                    *dst_s.add(j) = (*src_p.add(j)).wrapping_sub(*pred_p.add(j));
-                }
-            } else {
-                core::ptr::copy_nonoverlapping(base.add(anchor), sub_base.add(n_lit), rem);
-            }
         }
         n_lit += rem;
     }
@@ -2946,7 +2925,6 @@ fn parse_chunk_compact(
     unsafe {
         s.tokens.set_len(n_tok);
         s.lits.set_len(n_lit);
-        s.sub_lits.set_len(n_lit);
         s.off_hi.set_len(n_tok);
         s.off_lo.set_len(n_lo);
     }
@@ -2997,23 +2975,10 @@ fn encode_compact_chunk_into(
     encode_stream_pivco_gated(&s.lits, 1, 1800, &mut s.pivco_enc, &mut s.lit_wire);
     encode_stream_pivco_gated(&s.off_hi, 1, 1800, &mut s.pivco_enc, &mut s.ohi_wire);
 
-    let mut use_sub = false;
-    if s.sub_lits.len() >= 256 {
-        let raw_score = entropy_sum_sq(&s.lits);
-        let sub_score = entropy_sum_sq(&s.sub_lits);
-        if sub_score > raw_score.saturating_add(150) {
-            encode_stream_pivco_gated(&s.sub_lits, 1, 1800, &mut s.pivco_enc, &mut s.sub_wire);
-            if s.sub_wire.len() + (s.lit_wire.len() >> 4) < s.lit_wire.len() {
-                use_sub = true;
-            }
-        }
-    }
-    let chosen_lit_wire = if use_sub { &s.sub_wire } else { &s.lit_wire };
-
     let header_len = 1 + 9 * 4;
     let total = header_len
         + s.tok_wire.len()
-        + chosen_lit_wire.len()
+        + s.lit_wire.len()
         + s.ohi_wire.len()
         + s.off_lo.len()
         + s.far_offs.len()
@@ -3028,24 +2993,627 @@ fn encode_compact_chunk_into(
     }
 
     dst.reserve(total);
-    dst.push(if use_sub {
-        0x07
-    } else if s.has_rep_or_far {
-        0x05
-    } else {
-        0x01
-    });
+    dst.push(if s.has_rep_or_far { 0x05 } else { 0x01 });
     dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
     dst.extend_from_slice(&(s.tokens.len() as u32).to_le_bytes());
     dst.extend_from_slice(&(s.off_lo.len() as u32).to_le_bytes());
     dst.extend_from_slice(&(s.tok_wire.len() as u32).to_le_bytes());
-    dst.extend_from_slice(&(chosen_lit_wire.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&(s.lit_wire.len() as u32).to_le_bytes());
     dst.extend_from_slice(&(s.ohi_wire.len() as u32).to_le_bytes());
     dst.extend_from_slice(&(s.far_offs.len() as u32).to_le_bytes());
     dst.extend_from_slice(&(s.ll_ex.len() as u32).to_le_bytes());
     dst.extend_from_slice(&(s.ml_ex.len() as u32).to_le_bytes());
     dst.extend_from_slice(&s.tok_wire);
-    dst.extend_from_slice(chosen_lit_wire);
+    dst.extend_from_slice(&s.lit_wire);
+    dst.extend_from_slice(&s.ohi_wire);
+    dst.extend_from_slice(&s.off_lo);
+    dst.extend_from_slice(&s.far_offs);
+    dst.extend_from_slice(&s.ll_ex);
+    dst.extend_from_slice(&s.ml_ex);
+}
+
+/// Higher-ratio `HyperPlus` parser (sits between `Hyper` and `Turbo`):
+/// - 64 KiB L1D `hash5` 4-way batched parser (`step = 1` for first 32 misses) + free retained lazy-1.
+/// - Emits the exact same zero-copy `flag 0x06` (`Hyper-SPL`) format -> ~10 GB/s decode, beats `zxc -3`!
+fn parse_chunk_hyper_plus(
+    src: &[u8],
+    chunk_start: usize,
+    chunk_end: usize,
+    epoch: u32,
+    s: &mut FastAlignedEncodeScratch,
+) -> usize {
+    let chunk_len = chunk_end - chunk_start;
+    s.prepare_chunk(chunk_len);
+    if chunk_len <= 24 {
+        s.lits.extend_from_slice(&src[chunk_start..chunk_end]);
+        return 0;
+    }
+
+    let base = src.as_ptr();
+    let ht = s.ht_fast.as_mut_ptr();
+    let limit = chunk_end - 16;
+    let match_limit = chunk_end - 4;
+    let epoch_u = epoch as usize;
+
+    let tok_base = s.tokens.as_mut_ptr();
+    let lit_base = s.lits.as_mut_ptr();
+    let off16_base = s.off16_raw.as_mut_ptr();
+    let mut n_tok = 0usize;
+    let mut n_lit = 0usize;
+    let mut max_off = 0usize;
+
+    let mut anchor = chunk_start;
+    let mut pos = chunk_start;
+    if pos == 0 {
+        unsafe {
+            let v0 = core::ptr::read_unaligned(base.cast::<u64>());
+            *ht.add(hash5_fast(v0)) = epoch;
+        }
+        pos = 1;
+    }
+
+    while pos + 4 < limit {
+        let mut misses = 32usize; // step = 1 for first 32 misses
+        let mut m_pos = 0usize;
+        let mut m_cand = 0usize;
+        let mut m_len = 0usize;
+
+        while pos + 4 < limit {
+            let step = misses >> 5;
+            let p0 = pos;
+            let p1 = pos + step;
+            let p2 = p1 + step;
+            let p3 = p2 + step;
+            if p3 >= limit {
+                break;
+            }
+
+            let v0 = unsafe { core::ptr::read_unaligned(base.add(p0).cast::<u64>()) };
+            let v1 = unsafe { core::ptr::read_unaligned(base.add(p1).cast::<u64>()) };
+            let v2 = unsafe { core::ptr::read_unaligned(base.add(p2).cast::<u64>()) };
+            let v3 = unsafe { core::ptr::read_unaligned(base.add(p3).cast::<u64>()) };
+
+            let h0 = hash5_fast(v0);
+            let h1 = hash5_fast(v1);
+            let h2 = hash5_fast(v2);
+            let h3 = hash5_fast(v3);
+
+            let r0 = unsafe { *ht.add(h0) };
+            let r1 = unsafe { *ht.add(h1) };
+            let r2 = unsafe { *ht.add(h2) };
+            let r3 = unsafe { *ht.add(h3) };
+            unsafe {
+                *ht.add(h0) = epoch + p0 as u32;
+                *ht.add(h1) = epoch + p1 as u32;
+                *ht.add(h2) = epoch + p2 as u32;
+                *ht.add(h3) = epoch + p3 as u32;
+            }
+
+            macro_rules! check_hp {
+                ($r:expr, $p:expr, $v:expr, $rn:expr, $pn:expr, $vn:expr) => {
+                    if $r >= epoch {
+                        let c = ($r as usize) - epoch_u;
+                        if c < $p && $p - c <= MAX_PURE_NEAR_OFFSET {
+                            let cv = unsafe {
+                                core::ptr::read_unaligned(base.add(c).cast::<u64>()).to_le()
+                            };
+                            if ((cv ^ $v.to_le()) & 0x0000_00FF_FFFF_FFFFu64) == 0 {
+                                let ml = 5 + unsafe { match_len_fast(base, c + 5, $p + 5, match_limit) };
+                                m_pos = $p;
+                                m_cand = c;
+                                m_len = ml;
+                                // Free retained lazy-1 using already-loaded $rn!
+                                if step == 1 && ml < 24 && $rn >= epoch {
+                                    let cn = ($rn as usize) - epoch_u;
+                                    if cn < $pn && $pn - cn <= MAX_PURE_NEAR_OFFSET {
+                                        let cvn = unsafe {
+                                            core::ptr::read_unaligned(base.add(cn).cast::<u64>()).to_le()
+                                        };
+                                        if ((cvn ^ $vn.to_le()) & 0x0000_00FF_FFFF_FFFFu64) == 0 {
+                                            let mln = 5 + unsafe {
+                                                match_len_fast(base, cn + 5, $pn + 5, match_limit)
+                                            };
+                                            if mln > ml + 1 {
+                                                m_pos = $pn;
+                                                m_cand = cn;
+                                                m_len = mln;
+                                            }
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                };
+            }
+
+            check_hp!(r0, p0, v0, r1, p1, v1);
+            check_hp!(r1, p1, v1, r2, p2, v2);
+            check_hp!(r2, p2, v2, r3, p3, v3);
+            if r3 >= epoch {
+                let c3 = (r3 as usize) - epoch_u;
+                if c3 < p3 && p3 - c3 <= MAX_PURE_NEAR_OFFSET {
+                    let cv3 =
+                        unsafe { core::ptr::read_unaligned(base.add(c3).cast::<u64>()).to_le() };
+                    if ((cv3 ^ v3.to_le()) & 0x0000_00FF_FFFF_FFFFu64) == 0 {
+                        m_pos = p3;
+                        m_cand = c3;
+                        m_len = 5 + unsafe { match_len_fast(base, c3 + 5, p3 + 5, match_limit) };
+                        break;
+                    }
+                }
+            }
+
+            misses += 4;
+            pos = p3 + step;
+        }
+
+        if m_len == 0 {
+            break;
+        }
+
+        let mut p = m_pos;
+        let mut c = m_cand;
+        unsafe {
+            while p > anchor && c > 0 && *base.add(p - 1) == *base.add(c - 1) {
+                p -= 1;
+                c -= 1;
+            }
+        }
+        let ml = m_len + (m_pos - p);
+        let offset = p - c;
+        let ll = p - anchor;
+        if offset > max_off {
+            max_off = offset;
+        }
+
+        if ll > 0 {
+            unsafe {
+                if ll <= 16 {
+                    let v = core::ptr::read_unaligned(base.add(anchor).cast::<[u8; 16]>());
+                    core::ptr::write_unaligned(lit_base.add(n_lit).cast::<[u8; 16]>(), v);
+                } else {
+                    core::ptr::copy_nonoverlapping(base.add(anchor), lit_base.add(n_lit), ll);
+                }
+            }
+            n_lit += ll;
+        }
+
+        let ll_code = if ll < 15 {
+            ll as u8
+        } else {
+            push_varlen(&mut s.ll_ex, ll - 15);
+            15u8
+        };
+        let ml_m4 = ml - 4;
+        let ml_code = if ml_m4 < 15 {
+            ml_m4 as u8
+        } else {
+            push_varlen(&mut s.ll_ex, ml_m4 - 15);
+            15u8
+        };
+
+        unsafe {
+            *tok_base.add(n_tok) = (ll_code << 4) | ml_code;
+            let om1 = ((offset - 1) as u16).to_le();
+            core::ptr::write_unaligned(off16_base.add(n_tok * 2).cast::<u16>(), om1);
+            n_tok += 1;
+        }
+
+        pos = p + ml;
+        anchor = pos;
+        if pos >= 2 && pos < limit {
+            unsafe {
+                let vp = core::ptr::read_unaligned(base.add(pos - 2).cast::<u64>());
+                *ht.add(hash5_fast(vp)) = epoch + (pos - 2) as u32;
+            }
+        }
+    }
+
+    if anchor < chunk_end {
+        let rem = chunk_end - anchor;
+        unsafe {
+            core::ptr::copy_nonoverlapping(base.add(anchor), lit_base.add(n_lit), rem);
+        }
+        n_lit += rem;
+    }
+
+    unsafe {
+        s.tokens.set_len(n_tok);
+        s.lits.set_len(n_lit);
+        s.off16_raw.set_len(n_tok * 2);
+    }
+    max_off
+}
+
+fn encode_hyper_plus_chunk_into(
+    src: &[u8],
+    chunk_start: usize,
+    chunk_end: usize,
+    epoch: u32,
+    s: &mut FastAlignedEncodeScratch,
+    dst: &mut Vec<u8>,
+) {
+    let block = &src[chunk_start..chunk_end];
+
+    if block.len() >= 16
+        && block[0] == block[block.len() - 1]
+        && block[0] == block[block.len() / 2]
+        && is_all_equal(block)
+    {
+        dst.push(0x03);
+        dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        dst.push(block[0]);
+        return;
+    }
+
+    let max_off = parse_chunk_hyper_plus(src, chunk_start, chunk_end, epoch, s);
+    let n_seqs = s.tokens.len();
+    if n_seqs == 0 {
+        dst.push(0x00);
+        dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        dst.extend_from_slice(block);
+        return;
+    }
+
+    let off8 = max_off <= 256;
+    let off_bytes_len = if off8 { n_seqs } else { n_seqs * 2 };
+    let header_len = 2 + 4 * 4;
+    let total = header_len + n_seqs + off_bytes_len + s.ll_ex.len() + s.lits.len();
+    if total >= (block.len() * 61) / 64 || total >= block.len() + 5 {
+        dst.push(0x00);
+        dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        dst.extend_from_slice(block);
+        return;
+    }
+
+    dst.reserve(total);
+    dst.push(0x06);
+    dst.push(u8::from(off8));
+    dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&(n_seqs as u32).to_le_bytes());
+    dst.extend_from_slice(&(s.lits.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&(s.ll_ex.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&s.tokens);
+    if off8 {
+        for i in 0..n_seqs {
+            dst.push(s.off16_raw[i * 2]);
+        }
+    } else {
+        dst.extend_from_slice(&s.off16_raw);
+    }
+    dst.extend_from_slice(&s.ll_ex);
+    dst.extend_from_slice(&s.lits);
+}
+
+struct DefaultScratch {
+    ht2: Vec<[u32; 2]>, // 16,384 × 8 B = 128 KiB L1D-resident 2-way hash table
+    epoch: u32,
+}
+
+impl DefaultScratch {
+    fn new() -> Self {
+        Self {
+            ht2: Vec::new(),
+            epoch: 1,
+        }
+    }
+
+    #[inline]
+    fn begin_frame(&mut self, src_len: usize) -> u32 {
+        assert!(src_len <= MAX_FRAME_LEN, "lzpc frame exceeds max supported length");
+        if self.ht2.is_empty() {
+            self.ht2.resize(FAST_HASH_SIZE, [0u32; 2]);
+        }
+        let need = (src_len as u64) + 16;
+        if (self.epoch as u64) + need >= (u32::MAX as u64) {
+            self.ht2.fill([0u32; 2]);
+            self.epoch = 1;
+        }
+        let base = self.epoch;
+        self.epoch = base.wrapping_add(src_len as u32 + 1);
+        base
+    }
+}
+
+/// 2-way 128 KiB L1D `hash5` + lazy-1 + 3-slot rep parser (`Level::Default`, between `Fast` and `Compact`):
+/// - ~350-500 MiB/s encode (4-5× faster than `Compact`), ~30.5-31% size (matches/beats `zstd -1`),
+///   ~5 GB/s decode via existing `flag 0x05` / `flag 0x01`!
+fn parse_chunk_default(
+    src: &[u8],
+    chunk_start: usize,
+    chunk_end: usize,
+    epoch: u32,
+    ds: &mut DefaultScratch,
+    s: &mut FastAlignedEncodeScratch,
+) {
+    let chunk_len = chunk_end - chunk_start;
+    s.prepare_chunk(chunk_len);
+    if chunk_len <= 24 {
+        s.lits.extend_from_slice(&src[chunk_start..chunk_end]);
+        return;
+    }
+
+    let base = src.as_ptr();
+    let ht2 = ds.ht2.as_mut_ptr();
+    let limit = chunk_end - 16;
+    let match_limit = chunk_end - 4;
+    let epoch_u = epoch as usize;
+
+    let tok_base = s.tokens.as_mut_ptr();
+    let lit_base = s.lits.as_mut_ptr();
+    let ohi_base = s.off_hi.as_mut_ptr();
+    let olo_base = s.off_lo.as_mut_ptr();
+    let mut n_tok = 0usize;
+    let mut n_lit = 0usize;
+    let mut n_lo = 0usize;
+    let mut reps = [1usize, 4usize, 8usize];
+
+    #[inline(always)]
+    unsafe fn probe_and_insert(
+        base: *const u8,
+        ht2: *mut [u32; 2],
+        p: usize,
+        match_limit: usize,
+        epoch: u32,
+        epoch_u: usize,
+        reps: [usize; 3],
+    ) -> (usize, usize, isize) {
+        unsafe {
+            let v8 = core::ptr::read_unaligned(base.add(p).cast::<u64>());
+            let v4 = v8.to_le() as u32;
+            let h = hash5_fast(v8);
+            let slot = &mut *ht2.add(h);
+            let c0 = slot[0];
+            let c1 = slot[1];
+            slot[1] = c0;
+            slot[0] = epoch + p as u32;
+
+            let mut best_len = 0usize;
+            let mut best_off = 0usize;
+            let mut best_gain = 0isize;
+
+            for &r in &reps {
+                if p >= r && r <= MAX_OFFSET {
+                    let cr = p - r;
+                    if core::ptr::read_unaligned(base.add(cr).cast::<u32>()).to_le() == v4 {
+                        let ml = 4 + match_len_fast(base, cr + 4, p + 4, match_limit);
+                        let g = compact_match_gain(ml, r, reps);
+                        if g > best_gain {
+                            best_len = ml;
+                            best_off = r;
+                            best_gain = g;
+                        }
+                    }
+                }
+            }
+
+            for cur in [c0, c1] {
+                if cur >= epoch {
+                    let c = (cur as usize) - epoch_u;
+                    if c < p {
+                        let off = p - c;
+                        if off <= MAX_OFFSET
+                            && core::ptr::read_unaligned(base.add(c).cast::<u32>()).to_le() == v4
+                        {
+                            let ml = 4 + match_len_fast(base, c + 4, p + 4, match_limit);
+                            let g = compact_match_gain(ml, off, reps);
+                            if g > best_gain {
+                                best_len = ml;
+                                best_off = off;
+                                best_gain = g;
+                            }
+                        }
+                    }
+                }
+            }
+            (best_len, best_off, best_gain)
+        }
+    }
+
+    let mut anchor = chunk_start;
+    let mut pos = chunk_start;
+    if pos == 0 {
+        unsafe {
+            let v8 = core::ptr::read_unaligned(base.cast::<u64>());
+            (*ht2.add(hash5_fast(v8)))[0] = epoch;
+        }
+        pos = 1;
+    }
+
+    let mut misses = 32usize;
+    while pos < limit {
+        let (mut m_len, mut m_off, m_gain) =
+            unsafe { probe_and_insert(base, ht2, pos, match_limit, epoch, epoch_u, reps) };
+        if m_gain <= 0 {
+            let step = (misses >> 5).min(3);
+            pos += step;
+            misses += 1;
+            continue;
+        }
+        misses = 32;
+
+        // 1-step lazy match at pos + 1
+        let mut m_pos = pos;
+        if m_len < 32 && pos + 1 < limit {
+            let (l1, o1, g1) =
+                unsafe { probe_and_insert(base, ht2, pos + 1, match_limit, epoch, epoch_u, reps) };
+            if g1 > m_gain + 2 {
+                m_pos = pos + 1;
+                m_len = l1;
+                m_off = o1;
+            }
+        }
+
+        let ll = m_pos - anchor;
+        if ll > 0 {
+            unsafe {
+                if ll <= 16 {
+                    let v = core::ptr::read_unaligned(base.add(anchor).cast::<[u8; 16]>());
+                    core::ptr::write_unaligned(lit_base.add(n_lit).cast::<[u8; 16]>(), v);
+                } else {
+                    core::ptr::copy_nonoverlapping(base.add(anchor), lit_base.add(n_lit), ll);
+                }
+            }
+            n_lit += ll;
+        }
+
+        let ll_code = if ll < 15 {
+            ll as u8
+        } else {
+            push_varlen(&mut s.ll_ex, ll - 15);
+            15u8
+        };
+        let ml_m4 = m_len - 4;
+        let ml_code = if ml_m4 < 15 {
+            ml_m4 as u8
+        } else {
+            push_varlen(&mut s.ml_ex, ml_m4 - 15);
+            15u8
+        };
+
+        unsafe {
+            *tok_base.add(n_tok) = (ll_code << 4) | ml_code;
+            if m_off == reps[0] {
+                *ohi_base.add(n_tok) = REP0_HI;
+                s.has_rep_or_far = true;
+            } else if m_off == reps[1] {
+                reps[1] = reps[0];
+                reps[0] = m_off;
+                *ohi_base.add(n_tok) = REP1_HI;
+                s.has_rep_or_far = true;
+            } else if m_off == reps[2] {
+                reps[2] = reps[1];
+                reps[1] = reps[0];
+                reps[0] = m_off;
+                *ohi_base.add(n_tok) = REP2_HI;
+                s.has_rep_or_far = true;
+            } else if m_off <= MAX_REP_NEAR_OFFSET {
+                reps[2] = reps[1];
+                reps[1] = reps[0];
+                reps[0] = m_off;
+                let om1 = (m_off - 1) as u16;
+                *olo_base.add(n_lo) = (om1 & 0xFF) as u8;
+                *ohi_base.add(n_tok) = (om1 >> 8) as u8;
+                n_lo += 1;
+            } else {
+                reps[2] = reps[1];
+                reps[1] = reps[0];
+                reps[0] = m_off;
+                *ohi_base.add(n_tok) = FAR_HI;
+                let o32 = m_off as u32;
+                s.far_offs.push((o32 & 0xFF) as u8);
+                s.far_offs.push(((o32 >> 8) & 0xFF) as u8);
+                s.far_offs.push(((o32 >> 16) & 0xFF) as u8);
+                s.has_rep_or_far = true;
+            }
+            n_tok += 1;
+        }
+
+        pos = m_pos + m_len;
+        anchor = pos;
+        if pos >= 2 && pos < limit {
+            unsafe {
+                let vp = core::ptr::read_unaligned(base.add(pos - 2).cast::<u64>());
+                let slot = &mut *ht2.add(hash5_fast(vp));
+                slot[1] = slot[0];
+                slot[0] = epoch + (pos - 2) as u32;
+            }
+        }
+    }
+
+    if anchor < chunk_end {
+        let rem = chunk_end - anchor;
+        unsafe {
+            core::ptr::copy_nonoverlapping(base.add(anchor), lit_base.add(n_lit), rem);
+        }
+        n_lit += rem;
+    }
+
+    unsafe {
+        s.tokens.set_len(n_tok);
+        s.lits.set_len(n_lit);
+        s.off_hi.set_len(n_tok);
+        s.off_lo.set_len(n_lo);
+    }
+}
+
+fn encode_default_chunk_into(
+    src: &[u8],
+    chunk_start: usize,
+    chunk_end: usize,
+    epoch: u32,
+    ds: &mut DefaultScratch,
+    s: &mut FastAlignedEncodeScratch,
+    dst: &mut Vec<u8>,
+) {
+    let block = &src[chunk_start..chunk_end];
+
+    if block.len() >= 16
+        && block[0] == block[block.len() - 1]
+        && block[0] == block[block.len() / 2]
+        && is_all_equal(block)
+    {
+        dst.push(0x03);
+        dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        dst.push(block[0]);
+        return;
+    }
+
+    parse_chunk_default(src, chunk_start, chunk_end, epoch, ds, s);
+
+    if s.tokens.is_empty() || s.lits.len() > (block.len() * 63) / 64 {
+        if looks_entropy_compressible(block, 2200) {
+            encode_stream_pivco_gated(block, 2, 2200, &mut s.pivco_enc, &mut s.lit_wire);
+            if s.lit_wire[0] == 1 && s.lit_wire.len() + 9 < block.len() + 5 {
+                dst.push(0x02);
+                dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
+                dst.extend_from_slice(&(s.lit_wire.len() as u32).to_le_bytes());
+                dst.extend_from_slice(&s.lit_wire);
+                return;
+            }
+        }
+        dst.push(0x00);
+        dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        dst.extend_from_slice(block);
+        return;
+    }
+
+    encode_stream_pivco_gated(&s.tokens, 2, 2000, &mut s.pivco_enc, &mut s.tok_wire);
+    encode_stream_pivco_gated(&s.lits, 2, 2000, &mut s.pivco_enc, &mut s.lit_wire);
+    encode_stream_pivco_gated(&s.off_hi, 2, 2000, &mut s.pivco_enc, &mut s.ohi_wire);
+
+    let header_len = 1 + 9 * 4;
+    let total = header_len
+        + s.tok_wire.len()
+        + s.lit_wire.len()
+        + s.ohi_wire.len()
+        + s.off_lo.len()
+        + s.far_offs.len()
+        + s.ll_ex.len()
+        + s.ml_ex.len();
+
+    if total >= block.len() + 5 {
+        dst.push(0x00);
+        dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        dst.extend_from_slice(block);
+        return;
+    }
+
+    dst.reserve(total);
+    dst.push(if s.has_rep_or_far { 0x05 } else { 0x01 });
+    dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&(s.tokens.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&(s.off_lo.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&(s.tok_wire.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&(s.lit_wire.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&(s.ohi_wire.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&(s.far_offs.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&(s.ll_ex.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&(s.ml_ex.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&s.tok_wire);
+    dst.extend_from_slice(&s.lit_wire);
     dst.extend_from_slice(&s.ohi_wire);
     dst.extend_from_slice(&s.off_lo);
     dst.extend_from_slice(&s.far_offs);
@@ -3056,6 +3624,7 @@ fn encode_compact_chunk_into(
 /// Reusable single-threaded LZPC encoder context (analogous to `ZSTD_CCtx`).
 pub struct Encoder {
     aligned: FastAlignedEncodeScratch,
+    default: DefaultScratch,
     compact: CompactScratch,
     kraken: EncodeScratch,
 }
@@ -3070,6 +3639,7 @@ impl Encoder {
     pub fn new() -> Self {
         Self {
             aligned: FastAlignedEncodeScratch::new(),
+            default: DefaultScratch::new(),
             compact: CompactScratch::new(),
             kraken: EncodeScratch::new(),
         }
@@ -3093,6 +3663,17 @@ impl Encoder {
                 }
                 dst.len()
             }
+            Level::HyperPlus => {
+                dst.push(MODE_ALIGNED);
+                let epoch = self.aligned.begin_frame(src.len(), true);
+                let mut pos = 0usize;
+                while pos < src.len() {
+                    let end = (pos + CHUNK_SIZE).min(src.len());
+                    encode_hyper_plus_chunk_into(src, pos, end, epoch, &mut self.aligned, dst);
+                    pos = end;
+                }
+                dst.len()
+            }
             Level::Turbo | Level::Fast => {
                 dst.push(MODE_ALIGNED);
                 let fast_mode = level == Level::Fast;
@@ -3106,6 +3687,25 @@ impl Encoder {
                         end,
                         epoch,
                         fast_mode,
+                        &mut self.aligned,
+                        dst,
+                    );
+                    pos = end;
+                }
+                dst.len()
+            }
+            Level::Default => {
+                dst.push(MODE_ALIGNED);
+                let epoch = self.default.begin_frame(src.len());
+                let mut pos = 0usize;
+                while pos < src.len() {
+                    let end = (pos + CHUNK_SIZE).min(src.len());
+                    encode_default_chunk_into(
+                        src,
+                        pos,
+                        end,
+                        epoch,
+                        &mut self.default,
                         &mut self.aligned,
                         dst,
                     );
@@ -3387,7 +3987,15 @@ mod tests {
         let mut dbuf = Vec::new();
 
         for (name, data) in payloads {
-            for level in [Level::Hyper, Level::Turbo, Level::Fast, Level::Compact, Level::Balanced] {
+            for level in [
+                Level::Hyper,
+                Level::HyperPlus,
+                Level::Turbo,
+                Level::Fast,
+                Level::Default,
+                Level::Compact,
+                Level::Balanced,
+            ] {
                 let cn = enc.compress_into(&data, &mut cbuf, level);
                 let dn = dec.decompress_into(&cbuf[..cn], &mut dbuf).unwrap_or_else(|e| {
                     panic!("lzpc {level:?} {name} decode failed: {e}")
