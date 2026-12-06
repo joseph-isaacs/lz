@@ -3,7 +3,7 @@
 
 #[cfg(target_arch = "aarch64")]
 use core::arch::aarch64::{
-    uint8x16_t, vaddq_u8, vld1q_u8, vqtbl1q_u8, vst1q_u8,
+    uint8x16_t, vaddq_u8, vdupq_n_u8, vld1q_u8, vqtbl1q_u8, vst1q_u8,
 };
 
 /// Precomputed 16-byte shuffle masks for `offset in 1..16`: `SHUF_EXPAND[off][j] = j % off`.
@@ -88,6 +88,13 @@ pub unsafe fn copy_match_simd(mut dst: *mut u8, offset: usize, len: usize) {
                 let end = dst.add(len);
                 src = src.add(16);
                 dst = dst.add(16);
+                if offset >= 32 {
+                    while dst.add(32) <= end {
+                        core::ptr::copy_nonoverlapping(src, dst, 32);
+                        src = src.add(32);
+                        dst = dst.add(32);
+                    }
+                }
                 while dst < end {
                     core::ptr::copy_nonoverlapping(src, dst, 16);
                     src = src.add(16);
@@ -100,6 +107,24 @@ pub unsafe fn copy_match_simd(mut dst: *mut u8, offset: usize, len: usize) {
         // Fast overlapping copy (`1 <= offset < 16`)
         #[cfg(target_arch = "aarch64")]
         {
+            if offset == 1 {
+                let v = vdupq_n_u8(*dst.sub(1));
+                vst1q_u8(dst, v);
+                if len > 16 {
+                    let end = dst.add(len);
+                    dst = dst.add(16);
+                    while dst.add(32) <= end {
+                        vst1q_u8(dst, v);
+                        vst1q_u8(dst.add(16), v);
+                        dst = dst.add(32);
+                    }
+                    while dst < end {
+                        vst1q_u8(dst, v);
+                        dst = dst.add(16);
+                    }
+                }
+                return;
+            }
             let raw: uint8x16_t = vld1q_u8(dst.sub(offset));
             let expand_idx: uint8x16_t = vld1q_u8(SHUF_EXPAND.0[offset].as_ptr());
             let mut v: uint8x16_t = vqtbl1q_u8(raw, expand_idx);

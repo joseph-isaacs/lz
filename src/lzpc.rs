@@ -424,8 +424,14 @@ fn parse_chunk_pipelined(
         pos = 1;
     }
 
-    let skip_shift = if fast_mode { 6u32 } else { 5u32 };
-    let init_misses = 1usize << skip_shift;
+    let skip_shift = if fast_mode { 5u32 } else { 4u32 };
+    // Turbo starts at step = 2 (probes p0 & p0+2 in parallel -> 4B/iter, backward ext recovers skipped byte!)
+    let init_misses = if fast_mode {
+        1usize << skip_shift
+    } else {
+        2usize << skip_shift
+    };
+    let mut rep0 = 1usize;
 
     while pos < limit {
         let mut misses = init_misses;
@@ -433,68 +439,97 @@ fn parse_chunk_pipelined(
         let mut m_cand = 0usize;
         let mut m_len = 0usize;
 
+        // In Fast mode, cheap 1-compare rep0 check right at pos + 1 (great on strided CSV/SAO/XML/JSON!)
+        if fast_mode && pos + 1 < limit && rep0 <= pos + 1 {
+            let p1 = pos + 1;
+            let c1 = p1 - rep0;
+            if unsafe {
+                core::ptr::read_unaligned(base.add(c1).cast::<u32>())
+                    == core::ptr::read_unaligned(base.add(p1).cast::<u32>())
+            } {
+                let ml = 4 + unsafe { match_len_fast(base, c1 + 4, p1 + 4, match_limit) };
+                if rep0 <= MAX_NEAR_OFFSET || ml >= 10 {
+                    m_pos = p1;
+                    m_cand = c1;
+                    m_len = ml;
+                }
+            }
+        }
+
         // Pipelined 2-position scan: load & hash `pos` and `pos + step` together!
-        while pos + 2 < limit {
-            let step = misses >> skip_shift;
-            let p0 = pos;
-            let p1 = pos + step;
-            if p1 >= limit {
-                break;
-            }
+        if m_len == 0 {
+            while pos + 2 < limit {
+                let step = misses >> skip_shift;
+                let p0 = pos;
+                let p1 = pos + step;
+                if p1 >= limit {
+                    break;
+                }
 
-            let v0 = unsafe { core::ptr::read_unaligned(base.add(p0).cast::<u64>()) };
-            let v1 = unsafe { core::ptr::read_unaligned(base.add(p1).cast::<u64>()) };
-            let h0 = hash5(v0, hash_shift);
-            let h1 = hash5(v1, hash_shift);
+                let v0 = unsafe { core::ptr::read_unaligned(base.add(p0).cast::<u64>()) };
+                let v1 = unsafe { core::ptr::read_unaligned(base.add(p1).cast::<u64>()) };
+                let h0 = hash5(v0, hash_shift);
+                let h1 = hash5(v1, hash_shift);
 
-            // Issue BOTH hash-table loads before checking either!
-            let raw0 = unsafe { *ht.add(h0) };
-            let raw1 = unsafe { *ht.add(h1) };
-            unsafe {
-                *ht.add(h0) = epoch + p0 as u32;
-                *ht.add(h1) = epoch + p1 as u32;
-            }
+                // Issue BOTH hash-table loads before checking either!
+                let raw0 = unsafe { *ht.add(h0) };
+                let raw1 = unsafe { *ht.add(h1) };
+                unsafe {
+                    *ht.add(h0) = epoch + p0 as u32;
+                    *ht.add(h1) = epoch + p1 as u32;
+                }
 
-            if raw0 >= epoch {
-                let c0 = (raw0 as usize) - epoch_u;
-                if c0 < p0 {
-                    let off0 = p0 - c0;
-                    if off0 <= MAX_OFFSET
-                        && unsafe { core::ptr::read_unaligned(base.add(c0).cast::<u32>()) }
-                            == (v0 as u32)
-                    {
-                        let ml = 4 + unsafe { match_len_fast(base, c0 + 4, p0 + 4, match_limit) };
-                        if ml >= 5 || off0 <= 16_384 {
-                            m_pos = p0;
-                            m_cand = c0;
-                            m_len = ml;
-                            break;
+                if raw0 >= epoch {
+                    let c0 = (raw0 as usize) - epoch_u;
+                    if c0 < p0 {
+                        let off0 = p0 - c0;
+                        if off0 <= MAX_OFFSET
+                            && unsafe { core::ptr::read_unaligned(base.add(c0).cast::<u32>()) }
+                                == (v0 as u32)
+                        {
+                            let ml = 4 + unsafe { match_len_fast(base, c0 + 4, p0 + 4, match_limit) };
+                            let ok = if off0 <= MAX_NEAR_OFFSET {
+                                ml >= 5 || off0 <= 16_384
+                            } else {
+                                ml >= 10
+                            };
+                            if ok {
+                                m_pos = p0;
+                                m_cand = c0;
+                                m_len = ml;
+                                break;
+                            }
                         }
                     }
                 }
-            }
 
-            if raw1 >= epoch {
-                let c1 = (raw1 as usize) - epoch_u;
-                if c1 < p1 {
-                    let off1 = p1 - c1;
-                    if off1 <= MAX_OFFSET
-                        && unsafe { core::ptr::read_unaligned(base.add(c1).cast::<u32>()) }
-                            == (v1 as u32)
-                    {
-                        let ml = 4 + unsafe { match_len_fast(base, c1 + 4, p1 + 4, match_limit) };
-                        if ml >= 5 || off1 <= 16_384 {
-                            m_pos = p1;
-                            m_cand = c1;
-                            m_len = ml;
-                            break;
+                if raw1 >= epoch {
+                    let c1 = (raw1 as usize) - epoch_u;
+                    if c1 < p1 {
+                        let off1 = p1 - c1;
+                        if off1 <= MAX_OFFSET
+                            && unsafe { core::ptr::read_unaligned(base.add(c1).cast::<u32>()) }
+                                == (v1 as u32)
+                        {
+                            let ml = 4 + unsafe { match_len_fast(base, c1 + 4, p1 + 4, match_limit) };
+                            let ok = if off1 <= MAX_NEAR_OFFSET {
+                                ml >= 5 || off1 <= 16_384
+                            } else {
+                                ml >= 10
+                            };
+                            if ok {
+                                m_pos = p1;
+                                m_cand = c1;
+                                m_len = ml;
+                                break;
+                            }
                         }
                     }
                 }
-            }
 
-            misses += 2;
-            pos = p1 + step;
+                misses += 2;
+                pos = p1 + step;
+            }
         }
 
         if m_len == 0 {
@@ -517,8 +552,9 @@ fn parse_chunk_pipelined(
                             == (v1 as u32)
                     {
                         let l1 = 4 + unsafe { match_len_fast(base, c1 + 4, p1 + 4, match_limit) };
-                        let far_pen = usize::from(off1 > MAX_NEAR_OFFSET) * 2;
-                        if l1 > m_len + 1 + far_pen {
+                        let ok1 = off1 <= MAX_NEAR_OFFSET || l1 >= 10;
+                        let far_pen = usize::from(off1 > MAX_NEAR_OFFSET) * 3;
+                        if ok1 && l1 > m_len + 1 + far_pen {
                             m_pos = p1;
                             m_cand = c1;
                             m_len = l1;
@@ -539,6 +575,7 @@ fn parse_chunk_pipelined(
         }
         let ml = m_len + (m_pos - p);
         let offset = p - c;
+        rep0 = offset;
         let ll = p - anchor;
 
         if ll > 0 {
@@ -833,81 +870,90 @@ fn execute_fast16_lz<const HAS_FAR: bool>(
     }
 
     // Phase B (HOT LOOP for post-64KiB):
+    // Raw-pointer arithmetic + single 16B copy for `ll < 15 && ml <= 16` (`ml_code <= 12`)!
     // When `HAS_FAR == false`, EVERY non-zero `u16` offset is guaranteed `<= out_pos`!
-    // (When `HAS_FAR == true`, only the rare `off == 0` far branch checks `off <= out_pos`!)
-    while i < n_seqs && out_pos <= safe_out_end && lit_pos <= safe_lit_end {
-        let tok = unsafe { *tok_ptr.add(i) };
-        let ll_code = (tok >> 4) as usize;
-        let ml_code = (tok & 0x0F) as usize;
+    unsafe {
+        let mut dst_p = dst_ptr.add(out_pos);
+        let safe_dst_end = dst_ptr.add(safe_out_end);
+        let mut lit_p = lit_ptr.add(lit_pos);
+        let safe_lit_p_end = lit_ptr.add(safe_lit_end);
+        let mut tok_p = tok_ptr.add(i);
+        let tok_end = tok_ptr.add(n_seqs);
+        let mut off_p = off_ptr.add(i);
 
-        if ll_code < 15 && ml_code < 15 {
-            unsafe {
-                let lv = core::ptr::read_unaligned(lit_ptr.add(lit_pos).cast::<[u8; 16]>());
-                core::ptr::write_unaligned(dst_ptr.add(out_pos).cast::<[u8; 16]>(), lv);
-            }
-            lit_pos += ll_code;
-            out_pos += ll_code;
+        while tok_p < tok_end && dst_p <= safe_dst_end && lit_p <= safe_lit_p_end {
+            let tok = *tok_p;
+            tok_p = tok_p.add(1);
+            let ll_code = (tok >> 4) as usize;
+            let ml_code = (tok & 0x0F) as usize;
 
-            let mut off = unsafe { *off_ptr.add(i) as usize };
-            if HAS_FAR {
-                if off == 0 {
-                    off = read_far_off(far_offs, &mut far_i)?;
-                    if off == 0 || off > out_pos {
-                        return Err("lzpc far match offset OOB".into());
+            if ll_code < 15 && ml_code <= 12 {
+                // Single 16B literal copy (ll in 0..=14)
+                let lv = core::ptr::read_unaligned(lit_p.cast::<[u8; 16]>());
+                core::ptr::write_unaligned(dst_p.cast::<[u8; 16]>(), lv);
+                lit_p = lit_p.add(ll_code);
+                dst_p = dst_p.add(ll_code);
+
+                let mut off = *off_p as usize;
+                off_p = off_p.add(1);
+                if HAS_FAR {
+                    if off == 0 {
+                        off = read_far_off(far_offs, &mut far_i)?;
+                        let cur_out = dst_p.offset_from(dst_ptr) as usize;
+                        if off == 0 || off > cur_out {
+                            return Err("lzpc far match offset OOB".into());
+                        }
                     }
+                } else if off == 0 {
+                    return Err("lzpc zero offset in near block".into());
                 }
-            } else if off == 0 {
-                return Err("lzpc zero offset in near block".into());
-            }
-            let ml = 4 + ml_code;
-            unsafe {
-                let d = dst_ptr.add(out_pos);
-                if off >= 18 {
-                    let m0 = core::ptr::read_unaligned(d.sub(off).cast::<[u8; 16]>());
-                    let m1 = core::ptr::read_unaligned(d.sub(off).add(16).cast::<u16>());
-                    core::ptr::write_unaligned(d.cast::<[u8; 16]>(), m0);
-                    core::ptr::write_unaligned(d.add(16).cast::<u16>(), m1);
+                let ml = 4 + ml_code; // 4..=16: SINGLE 16B load+store when off >= 16!
+                if off >= 16 {
+                    let m0 = core::ptr::read_unaligned(dst_p.sub(off).cast::<[u8; 16]>());
+                    core::ptr::write_unaligned(dst_p.cast::<[u8; 16]>(), m0);
                 } else {
-                    copy_match_simd(d, off, ml);
+                    copy_match_simd(dst_p, off, ml);
                 }
+                dst_p = dst_p.add(ml);
+                continue;
             }
-            out_pos += ml;
-            i += 1;
-            continue;
+
+            let cur_lit = lit_p.offset_from(lit_ptr) as usize;
+            let cur_out = dst_p.offset_from(dst_ptr) as usize;
+            let ll = if ll_code < 15 {
+                ll_code
+            } else {
+                15 + read_varlen(ll_ex, &mut lle_i)?
+            };
+            if ll > 0 {
+                if cur_lit + ll > lits_n || cur_out + ll > block_end {
+                    return Err("lzpc lit OOB".into());
+                }
+                wildcopy_16(dst_p, lit_p, ll);
+                lit_p = lit_p.add(ll);
+                dst_p = dst_p.add(ll);
+            }
+            let ml = if ml_code < 15 {
+                4 + ml_code
+            } else {
+                19 + read_varlen(ml_ex, &mut mle_i)?
+            };
+            let mut off = *off_p as usize;
+            off_p = off_p.add(1);
+            if HAS_FAR && off == 0 {
+                off = read_far_off(far_offs, &mut far_i)?;
+            }
+            let cur_out2 = dst_p.offset_from(dst_ptr) as usize;
+            if off == 0 || off > cur_out2 || cur_out2 + ml > block_end {
+                return Err("lzpc match OOB".into());
+            }
+            copy_match_simd(dst_p, off, ml);
+            dst_p = dst_p.add(ml);
         }
 
-        let ll = if ll_code < 15 {
-            ll_code
-        } else {
-            15 + read_varlen(ll_ex, &mut lle_i)?
-        };
-        if ll > 0 {
-            if lit_pos + ll > lits_n || out_pos + ll > block_end {
-                return Err("lzpc lit OOB".into());
-            }
-            unsafe {
-                wildcopy_16(dst_ptr.add(out_pos), lit_ptr.add(lit_pos), ll);
-            }
-            lit_pos += ll;
-            out_pos += ll;
-        }
-        let ml = if ml_code < 15 {
-            4 + ml_code
-        } else {
-            19 + read_varlen(ml_ex, &mut mle_i)?
-        };
-        let mut off = unsafe { *off_ptr.add(i) as usize };
-        if HAS_FAR && off == 0 {
-            off = read_far_off(far_offs, &mut far_i)?;
-        }
-        if off == 0 || off > out_pos || out_pos + ml > block_end {
-            return Err("lzpc match OOB".into());
-        }
-        unsafe {
-            copy_match_simd(dst_ptr.add(out_pos), off, ml);
-        }
-        out_pos += ml;
-        i += 1;
+        out_pos = dst_p.offset_from(dst_ptr) as usize;
+        lit_pos = lit_p.offset_from(lit_ptr) as usize;
+        i = tok_p.offset_from(tok_ptr) as usize;
     }
 
     // Phase C: Tail sequences
