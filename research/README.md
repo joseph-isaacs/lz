@@ -18,6 +18,7 @@
 | 08 | [`08-dictionaries-and-fsst12.md`](08-dictionaries-and-fsst12.md) | Zstd COVER & FastCOVER (greedy Set Cover + frequency zeroing, 10× faster, 1.5–2× over naive slice sampling), FSST12 & OptFSST12 (4,096 symbols + DP segmentation = +17% ratio & 1.2× faster decode), Vortex DFA `LIKE` pushdown. |
 | 09 | [`09-leviathan-bitknit-and-beam-dp.md`](09-leviathan-bitknit-and-beam-dp.md) | Oodle Leviathan's 6 literal modes (`raw`, `sub`, `lam`, `o1` 16-stream high-nibble, `sub_and_3`, `sub_and_f`), BitKnit's nibble-packed `uint32_t mtf_state` & slot-2 insertion, and Charles Bloom's $K=4$ braided beam DP. |
 | 10 | [`10-simd-entropy-and-htscodecs.md`](10-simd-entropy-and-htscodecs.md) | `htscodecs` vectorized `32x16` rANS on ARM64 NEON (`vqtbl1q_u8` 16-entry LUT renorm!), AVX2 (`permutevar8x32`), and AVX-512 (`vpexpandw`), Downfall/GDS gather workaround, 6-stream Huffman, and hybrid per-stream entropy recipe. |
+| 11 | [`11-lzpc-pareto-learnings-and-roadmap.md`](11-lzpc-pareto-learnings-and-roadmap.md) | Empirical learnings from Rounds 0–20 + `Hyper` + `Compact` + 6 Codex audits: 5-tier LZPC family, quantified wins, proven dead-ends (do not repeat), next ratio/speed breakthroughs, and safety/fairness audit checklist. |
 
 ---
 

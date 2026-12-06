@@ -23,8 +23,10 @@ const MODE_ALIGNED: u8 = 1;
 
 const CHUNK_SIZE: usize = 256 * 1024;
 const MAX_PURE_NEAR_OFFSET: usize = 65_536; // (offset - 1) in 0..=65535 for flags 0x01 & 0x04!
-const MAX_REP_NEAR_OFFSET: usize = 254 * 256; // 65,024 ((offset - 1) >> 8 in 0..=253 for flag 0x05)
-const REP0_HI: u8 = 254;
+const MAX_REP_NEAR_OFFSET: usize = 252 * 256; // 64,512 ((offset - 1) >> 8 in 0..=251 for flag 0x05)
+const REP0_HI: u8 = 252;
+const REP1_HI: u8 = 253;
+const REP2_HI: u8 = 254;
 const FAR_HI: u8 = 255;
 const MAX_OFFSET: usize = (1 << 20) - 1; // 1 MiB sliding window for Fast
 const MAX_FRAME_LEN: usize = ((u32::MAX as usize) / 2) - 64;
@@ -326,88 +328,9 @@ fn unpack_aligned_offsets_u32(
     let mut lo_i = 0usize;
     let mut far_i = 0usize;
     let mut rep0 = 1u32;
+    let mut rep1 = 4u32;
+    let mut rep2 = 8u32;
     let mut max_off = 0u32;
-
-    if far_len == 0 && lo_len > 0 {
-        let lo_last = lo_len - 1;
-        let mut bad_far = false;
-        let mut i = 0usize;
-        while i + 4 <= n && lo_i + 4 <= lo_len {
-            unsafe {
-                let h0 = *hi_ptr.add(i);
-                let h1 = *hi_ptr.add(i + 1);
-                let h2 = *hi_ptr.add(i + 2);
-                let h3 = *hi_ptr.add(i + 3);
-                bad_far |= (h0 == FAR_HI) | (h1 == FAR_HI) | (h2 == FAR_HI) | (h3 == FAR_HI);
-
-                let r0_f = h0 == REP0_HI;
-                let o0 = if r0_f {
-                    rep0
-                } else {
-                    1 + (((h0 as u32) << 8) | (*lo_ptr.add(lo_i) as u32))
-                };
-                rep0 = o0;
-                lo_i += usize::from(!r0_f);
-
-                let r1_f = h1 == REP0_HI;
-                let o1 = if r1_f {
-                    rep0
-                } else {
-                    1 + (((h1 as u32) << 8) | (*lo_ptr.add(lo_i) as u32))
-                };
-                rep0 = o1;
-                lo_i += usize::from(!r1_f);
-
-                let r2_f = h2 == REP0_HI;
-                let o2 = if r2_f {
-                    rep0
-                } else {
-                    1 + (((h2 as u32) << 8) | (*lo_ptr.add(lo_i) as u32))
-                };
-                rep0 = o2;
-                lo_i += usize::from(!r2_f);
-
-                let r3_f = h3 == REP0_HI;
-                let o3 = if r3_f {
-                    rep0
-                } else {
-                    1 + (((h3 as u32) << 8) | (*lo_ptr.add(lo_i) as u32))
-                };
-                rep0 = o3;
-                lo_i += usize::from(!r3_f);
-
-                *dst_ptr.add(i) = o0;
-                *dst_ptr.add(i + 1) = o1;
-                *dst_ptr.add(i + 2) = o2;
-                *dst_ptr.add(i + 3) = o3;
-                max_off = max_off.max(o0).max(o1).max(o2).max(o3);
-            }
-            i += 4;
-        }
-        while i < n {
-            let hi = unsafe { *hi_ptr.add(i) };
-            bad_far |= hi == FAR_HI;
-            let is_rep = hi == REP0_HI;
-            let safe_idx = lo_i.min(lo_last);
-            let lo = unsafe { *lo_ptr.add(safe_idx) };
-            let cand = 1 + (((hi as u32) << 8) | (lo as u32));
-            let o = if is_rep { rep0 } else { cand };
-            rep0 = o;
-            lo_i += usize::from(!is_rep);
-            unsafe {
-                *dst_ptr.add(i) = o;
-            }
-            max_off = max_off.max(o);
-            i += 1;
-        }
-        if bad_far {
-            return Err("lzpc unexpected far marker".into());
-        }
-        if lo_i != lo_len {
-            return Err("lzpc off_lo length mismatch".into());
-        }
-        return Ok(max_off as usize);
-    }
 
     for i in 0..n {
         let hi = unsafe { *hi_ptr.add(i) };
@@ -418,10 +341,23 @@ fn unpack_aligned_offsets_u32(
             let lo = unsafe { *lo_ptr.add(lo_i) };
             lo_i += 1;
             let v = 1 + (((hi as u32) << 8) | (lo as u32));
+            rep2 = rep1;
+            rep1 = rep0;
             rep0 = v;
             v
         } else if hi == REP0_HI {
             rep0
+        } else if hi == REP1_HI {
+            let v = rep1;
+            rep1 = rep0;
+            rep0 = v;
+            v
+        } else if hi == REP2_HI {
+            let v = rep2;
+            rep2 = rep1;
+            rep1 = rep0;
+            rep0 = v;
+            v
         } else {
             if far_i + 3 > far_len {
                 return Err("lzpc far_offs OOB".into());
@@ -435,6 +371,8 @@ fn unpack_aligned_offsets_u32(
                 return Err("lzpc zero far offset".into());
             }
             far_i += 3;
+            rep2 = rep1;
+            rep1 = rep0;
             rep0 = v;
             v
         };
@@ -762,6 +700,8 @@ fn parse_chunk_fast(
     }
 
     let mut rep0 = 1usize;
+    let mut rep1 = 4usize;
+    let mut rep2 = 8usize;
     let mut rep0_probe_hits = 0usize;
     let mut rep0_enabled = false;
 
@@ -935,7 +875,7 @@ fn parse_chunk_fast(
         unsafe {
             *tok_base.add(n_tok) = (ll_code << 4) | ml_code;
             if n_tok < 64 {
-                if offset == rep0 {
+                if offset == rep0 || offset == rep1 || offset == rep2 {
                     rep0_probe_hits += 1;
                 }
                 if n_tok == 63 {
@@ -945,13 +885,28 @@ fn parse_chunk_fast(
             if rep0_enabled && offset == rep0 {
                 *ohi_base.add(n_tok) = REP0_HI;
                 s.has_rep_or_far = true;
+            } else if rep0_enabled && offset == rep1 {
+                rep1 = rep0;
+                rep0 = offset;
+                *ohi_base.add(n_tok) = REP1_HI;
+                s.has_rep_or_far = true;
+            } else if rep0_enabled && offset == rep2 {
+                rep2 = rep1;
+                rep1 = rep0;
+                rep0 = offset;
+                *ohi_base.add(n_tok) = REP2_HI;
+                s.has_rep_or_far = true;
             } else if offset <= MAX_REP_NEAR_OFFSET {
+                rep2 = rep1;
+                rep1 = rep0;
                 rep0 = offset;
                 let om1 = (offset - 1) as u16;
                 *olo_base.add(n_lo) = (om1 & 0xFF) as u8;
                 *ohi_base.add(n_tok) = (om1 >> 8) as u8;
                 n_lo += 1;
             } else {
+                rep2 = rep1;
+                rep1 = rep0;
                 rep0 = offset;
                 *ohi_base.add(n_tok) = FAR_HI;
                 let o32 = offset as u32;
@@ -2499,9 +2454,11 @@ impl CompactScratch {
 }
 
 #[inline(always)]
-fn compact_match_gain(ml: usize, off: usize, rep0: usize) -> isize {
-    let cost_half: isize = if off == rep0 {
+fn compact_match_gain(ml: usize, off: usize, reps: [usize; 3]) -> isize {
+    let cost_half: isize = if off == reps[0] {
         1 // ~0.5-1.0 byte (REP0_HI, PIVCO-compressed!)
+    } else if off == reps[1] || off == reps[2] {
+        2 // ~1.0 byte (REP1_HI / REP2_HI)
     } else if off <= 256 {
         4 // 2.0 bytes
     } else if off <= 8192 {
@@ -2551,7 +2508,7 @@ fn parse_chunk_compact(
     let mut n_tok = 0usize;
     let mut n_lit = 0usize;
     let mut n_lo = 0usize;
-    let mut rep0 = 1usize;
+    let mut reps = [1usize, 4usize, 8usize];
 
     #[inline(always)]
     unsafe fn insert_pos(base: *const u8, head: *mut u32, prev: *mut u32, p: usize, epoch: u32) {
@@ -2573,7 +2530,7 @@ fn parse_chunk_compact(
         match_limit: usize,
         epoch: u32,
         epoch_u: usize,
-        rep0: usize,
+        reps: [usize; 3],
     ) -> (usize, usize, isize) {
         unsafe {
             let v4 = core::ptr::read_unaligned(base.add(p).cast::<u32>()).to_le();
@@ -2581,18 +2538,20 @@ fn parse_chunk_compact(
             let mut best_off = 0usize;
             let mut best_gain = 0isize;
 
-            // Check rep0 first (highest priority, 1-byte offset cost!)
-            if p >= rep0 && rep0 <= COMPACT_MAX_OFF {
-                let cr = p - rep0;
-                if core::ptr::read_unaligned(base.add(cr).cast::<u32>()).to_le() == v4 {
-                    let ml = 4 + match_len_fast(base, cr + 4, p + 4, match_limit);
-                    let g = compact_match_gain(ml, rep0, rep0);
-                    if g > best_gain {
-                        best_len = ml;
-                        best_off = rep0;
-                        best_gain = g;
-                        if ml >= 64 {
-                            return (best_len, best_off, best_gain);
+            // Check rep0, rep1, rep2 first (1-byte offset cost!)
+            for &r in &reps {
+                if p >= r && r <= COMPACT_MAX_OFF {
+                    let cr = p - r;
+                    if core::ptr::read_unaligned(base.add(cr).cast::<u32>()).to_le() == v4 {
+                        let ml = 4 + match_len_fast(base, cr + 4, p + 4, match_limit);
+                        let g = compact_match_gain(ml, r, reps);
+                        if g > best_gain {
+                            best_len = ml;
+                            best_off = r;
+                            best_gain = g;
+                            if ml >= 64 {
+                                return (best_len, best_off, best_gain);
+                            }
                         }
                     }
                 }
@@ -2617,7 +2576,7 @@ fn parse_chunk_compact(
                     && core::ptr::read_unaligned(base.add(c).cast::<u32>()).to_le() == v4
                 {
                     let ml = 4 + match_len_fast(base, c + 4, p + 4, match_limit);
-                    let g = compact_match_gain(ml, off, rep0);
+                    let g = compact_match_gain(ml, off, reps);
                     if g > best_gain {
                         best_len = ml;
                         best_off = off;
@@ -2646,7 +2605,7 @@ fn parse_chunk_compact(
 
     while pos < limit {
         let (mut m_len, mut m_off, mut m_gain) =
-            unsafe { find_best(base, head, prev, pos, match_limit, epoch, epoch_u, rep0) };
+            unsafe { find_best(base, head, prev, pos, match_limit, epoch, epoch_u, reps) };
         unsafe { insert_pos(base, head, prev, pos, epoch) };
 
         if m_gain <= 0 {
@@ -2659,7 +2618,7 @@ fn parse_chunk_compact(
         if m_len < 64 && m_pos + 1 < limit {
             let p1 = m_pos + 1;
             let (l1, o1, g1) =
-                unsafe { find_best(base, head, prev, p1, match_limit, epoch, epoch_u, rep0) };
+                unsafe { find_best(base, head, prev, p1, match_limit, epoch, epoch_u, reps) };
             unsafe { insert_pos(base, head, prev, p1, epoch) };
             if g1 > m_gain + 2 {
                 m_pos = p1;
@@ -2669,7 +2628,7 @@ fn parse_chunk_compact(
                 if m_len < 64 && m_pos + 1 < limit {
                     let p2 = m_pos + 1;
                     let (l2, o2, g2) = unsafe {
-                        find_best(base, head, prev, p2, match_limit, epoch, epoch_u, rep0)
+                        find_best(base, head, prev, p2, match_limit, epoch, epoch_u, reps)
                     };
                     unsafe { insert_pos(base, head, prev, p2, epoch) };
                     if g2 > m_gain + 2 {
@@ -2681,7 +2640,7 @@ fn parse_chunk_compact(
             } else if m_len < 32 && m_pos + 2 < limit {
                 let p2 = m_pos + 2;
                 let (l2, o2, g2) =
-                    unsafe { find_best(base, head, prev, p2, match_limit, epoch, epoch_u, rep0) };
+                    unsafe { find_best(base, head, prev, p2, match_limit, epoch, epoch_u, reps) };
                 if g2 > m_gain + 4 {
                     unsafe { insert_pos(base, head, prev, p2, epoch) };
                     m_pos = p2;
@@ -2720,17 +2679,32 @@ fn parse_chunk_compact(
 
         unsafe {
             *tok_base.add(n_tok) = (ll_code << 4) | ml_code;
-            if m_off == rep0 {
+            if m_off == reps[0] {
                 *ohi_base.add(n_tok) = REP0_HI;
                 s.has_rep_or_far = true;
+            } else if m_off == reps[1] {
+                reps[1] = reps[0];
+                reps[0] = m_off;
+                *ohi_base.add(n_tok) = REP1_HI;
+                s.has_rep_or_far = true;
+            } else if m_off == reps[2] {
+                reps[2] = reps[1];
+                reps[1] = reps[0];
+                reps[0] = m_off;
+                *ohi_base.add(n_tok) = REP2_HI;
+                s.has_rep_or_far = true;
             } else if m_off <= MAX_REP_NEAR_OFFSET {
-                rep0 = m_off;
+                reps[2] = reps[1];
+                reps[1] = reps[0];
+                reps[0] = m_off;
                 let om1 = (m_off - 1) as u16;
                 *olo_base.add(n_lo) = (om1 & 0xFF) as u8;
                 *ohi_base.add(n_tok) = (om1 >> 8) as u8;
                 n_lo += 1;
             } else {
-                rep0 = m_off;
+                reps[2] = reps[1];
+                reps[1] = reps[0];
+                reps[0] = m_off;
                 *ohi_base.add(n_tok) = FAR_HI;
                 let o32 = m_off as u32;
                 s.far_offs.push((o32 & 0xFF) as u8);
