@@ -2661,7 +2661,7 @@ fn parse_chunk_compact(
     let tags_ptr = cs.tags.as_mut_ptr();
     let pos_ptr = cs.pos.as_mut_ptr();
     let head_ptr = cs.head.as_mut_ptr();
-    let limit = chunk_end - 12;
+    let limit = chunk_end - 16;
     let match_limit = chunk_end - 4;
     let epoch_u = epoch as usize;
 

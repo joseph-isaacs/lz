@@ -159,7 +159,7 @@ pub unsafe fn copy_match_simd(mut dst: *mut u8, offset: usize, len: usize) {
 /// Uses NEON `vaddq_u8` 16B/step when `rep0 >= 16`.
 ///
 /// # Safety
-/// `dst` must have `len + 16` writable bytes ahead and `rep0` valid bytes behind.
+/// `rep0` must be `> 0`. `dst` must have `len + 16` writable bytes ahead and `rep0` valid bytes behind.
 /// `lit` must have `len + 16` readable bytes ahead.
 #[inline(always)]
 pub unsafe fn copy_sub_literals_simd(
