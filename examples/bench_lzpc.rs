@@ -4,7 +4,7 @@
 //! - LZPC (`pivco_lz::lzpc` reusable `Encoder`/`Decoder`, pre-allocated buffers, single-threaded, no checksum)
 //!
 //! Fairness guarantees (audited by Codex Fairness Reviewer):
-//! - Single-threaded, checksum-free, reusable-context, zero-allocation steady-state for ALL codecs.
+//! - Single-threaded, checksum-free, reusable-context steady-state for ALL codecs.
 //! - Full byte-for-byte roundtrip verification both before AND after timing.
 //! - `black_box` applied to both input slices and written output slices.
 //! - Time-based warmup + median of multiple trials; reports both GMean MiB/s and Aggregate MiB/s (TotBytes / TotTime).
@@ -371,7 +371,7 @@ fn main() {
             .unwrap_or_else(|e| panic!("Required corpus file missing {}: {e}", path.display()));
         let slice = &raw[..raw.len().min(max_bytes)];
 
-        // Rotate codec evaluation order across files to eliminate systematic ordering bias.
+        // Rotate codec evaluation order across files to reduce systematic ordering bias.
         let n_codecs = codec_names.len();
         let mut rows: Vec<Option<BenchResult>> = vec![None; n_codecs];
         for step in 0..n_codecs {

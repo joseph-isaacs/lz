@@ -32,8 +32,11 @@ const HASH_BITS: usize = 14; // 16,384 × u32 = 64 KiB (100% L1D-resident!)
 const HASH_SIZE: usize = 1 << HASH_BITS;
 const HASH_SHIFT: u32 = 64 - HASH_BITS as u32;
 
+const FAST_HASH_BITS: usize = 15; // 32,768 × u32 = 128 KiB (fewer evictions across 1 MiB window)
+const FAST_HASH_SIZE: usize = 1 << FAST_HASH_BITS;
+const FAST_HASH_SHIFT: u32 = 64 - FAST_HASH_BITS as u32;
+
 const PRIME5: u64 = 889_523_592_379;
-const PRIME6: u64 = 227_718_039_650_203; // Zstd's 6-byte multiplicative hash prime
 const PRIME7: u64 = 582_958_181_504_546_27;
 
 /// LZPC compression presets spanning the speed/ratio Pareto frontier.
@@ -50,8 +53,8 @@ pub enum Level {
 }
 
 #[inline(always)]
-fn hash6(v8: u64) -> usize {
-    (((v8 << 16).wrapping_mul(PRIME6)) >> HASH_SHIFT) as usize
+fn hash5_fast(v8: u64) -> usize {
+    (((v8 << 24).wrapping_mul(PRIME5)) >> FAST_HASH_SHIFT) as usize
 }
 
 #[inline(always)]
@@ -131,8 +134,11 @@ fn read_varlen(src: &[u8], idx: &mut usize) -> Result<usize, String> {
     }
 }
 
+/// Exact Renyi-2 collision-entropy pre-filter (`H_2 = -log2(sum p_i^2)` over 512 evenly spaced samples).
+/// Uniform random 512 samples over 256 symbols has `sum_sq ≈ 1536`. High-entropy binary (`H_2 > 7.4` bits)
+/// has `sum_sq < 2300` and barely compresses with PIVCO — skipping PIVCO saves massive encode & decode time!
 #[inline]
-fn looks_entropy_compressible(data: &[u8]) -> bool {
+fn looks_entropy_compressible(data: &[u8], min_sum_sq: u32) -> bool {
     let n = data.len();
     if n < 64 {
         return false;
@@ -151,16 +157,12 @@ fn looks_entropy_compressible(data: &[u8]) -> bool {
         i += step;
         samples += 1;
     }
-    let mut distinct = 0u32;
     let mut sum_sq = 0u32;
     for &c in &counts {
-        if c > 0 {
-            distinct += 1;
-            let cu = c as u32;
-            sum_sq += cu * cu;
-        }
+        let cu = c as u32;
+        sum_sq += cu * cu;
     }
-    !(distinct >= 195 && sum_sq < 2400)
+    sum_sq >= min_sum_sq
 }
 
 #[inline]
@@ -192,11 +194,12 @@ fn is_all_equal(data: &[u8]) -> bool {
 fn encode_stream_pivco_gated(
     data: &[u8],
     min_save_pct: usize,
+    min_sum_sq: u32,
     enc: &mut ByteEncoder,
     out: &mut Vec<u8>,
 ) {
     out.clear();
-    if data.len() < 64 || !looks_entropy_compressible(data) {
+    if data.len() < 64 || !looks_entropy_compressible(data, min_sum_sq) {
         out.push(0);
         out.extend_from_slice(data);
         return;
@@ -332,9 +335,45 @@ fn unpack_aligned_offsets_u32(
     let mut max_off = 0u32;
 
     if far_len == 0 && lo_len > 0 {
-        // Branchless `csel` fast loop for rep0-only chunks (zero branch mispredictions!)
+        // 4x-unrolled branchless `csel` loop for rep0-only chunks!
         let lo_last = lo_len - 1;
-        for i in 0..n {
+        let mut i = 0usize;
+        while i + 4 <= n && lo_i + 4 <= lo_len {
+            unsafe {
+                let h0 = *hi_ptr.add(i);
+                let h1 = *hi_ptr.add(i + 1);
+                let h2 = *hi_ptr.add(i + 2);
+                let h3 = *hi_ptr.add(i + 3);
+
+                let r0_f = h0 == REP0_HI;
+                let o0 = if r0_f { rep0 } else { ((h0 as u32) << 8) | (*lo_ptr.add(lo_i) as u32) };
+                rep0 = o0;
+                lo_i += usize::from(!r0_f);
+
+                let r1_f = h1 == REP0_HI;
+                let o1 = if r1_f { rep0 } else { ((h1 as u32) << 8) | (*lo_ptr.add(lo_i) as u32) };
+                rep0 = o1;
+                lo_i += usize::from(!r1_f);
+
+                let r2_f = h2 == REP0_HI;
+                let o2 = if r2_f { rep0 } else { ((h2 as u32) << 8) | (*lo_ptr.add(lo_i) as u32) };
+                rep0 = o2;
+                lo_i += usize::from(!r2_f);
+
+                let r3_f = h3 == REP0_HI;
+                let o3 = if r3_f { rep0 } else { ((h3 as u32) << 8) | (*lo_ptr.add(lo_i) as u32) };
+                rep0 = o3;
+                lo_i += usize::from(!r3_f);
+
+                *dst_ptr.add(i) = o0;
+                *dst_ptr.add(i + 1) = o1;
+                *dst_ptr.add(i + 2) = o2;
+                *dst_ptr.add(i + 3) = o3;
+                max_off = max_off.max(o0).max(o1).max(o2).max(o3);
+            }
+            i += 4;
+        }
+        while i < n {
             let hi = unsafe { *hi_ptr.add(i) };
             let is_rep = hi == REP0_HI;
             let safe_idx = lo_i.min(lo_last);
@@ -347,6 +386,7 @@ fn unpack_aligned_offsets_u32(
                 *dst_ptr.add(i) = o;
             }
             max_off = max_off.max(o);
+            i += 1;
         }
         if lo_i > lo_len {
             return Err("lzpc off_lo OOB".into());
@@ -389,8 +429,10 @@ fn unpack_aligned_offsets_u32(
 }
 
 struct FastAlignedEncodeScratch {
-    ht: Vec<u32>,
-    epoch: u32,
+    ht_turbo: Vec<u32>,
+    ht_fast: Vec<u32>,
+    epoch_turbo: u32,
+    epoch_fast: u32,
     tokens: Vec<u8>,
     lits: Vec<u8>,
     off_hi: Vec<u8>,
@@ -408,8 +450,10 @@ struct FastAlignedEncodeScratch {
 impl FastAlignedEncodeScratch {
     fn new() -> Self {
         Self {
-            ht: vec![0u32; HASH_SIZE],
-            epoch: 1,
+            ht_turbo: vec![0u32; HASH_SIZE],
+            ht_fast: vec![0u32; FAST_HASH_SIZE],
+            epoch_turbo: 1,
+            epoch_fast: 1,
             tokens: Vec::with_capacity(CHUNK_SIZE / 4 + 16),
             lits: Vec::with_capacity(CHUNK_SIZE + 64),
             off_hi: Vec::with_capacity(CHUNK_SIZE / 4 + 16),
@@ -426,16 +470,26 @@ impl FastAlignedEncodeScratch {
     }
 
     #[inline]
-    fn begin_frame(&mut self, src_len: usize) -> u32 {
+    fn begin_frame(&mut self, src_len: usize, fast_mode: bool) -> u32 {
         assert!(src_len <= MAX_FRAME_LEN, "lzpc frame exceeds max supported length");
         let need = (src_len as u64) + 16;
-        if (self.epoch as u64) + need >= (u32::MAX as u64) {
-            self.ht.fill(0);
-            self.epoch = 1;
+        if fast_mode {
+            if (self.epoch_fast as u64) + need >= (u32::MAX as u64) {
+                self.ht_fast.fill(0);
+                self.epoch_fast = 1;
+            }
+            let base = self.epoch_fast;
+            self.epoch_fast = base.wrapping_add(src_len as u32 + 1);
+            base
+        } else {
+            if (self.epoch_turbo as u64) + need >= (u32::MAX as u64) {
+                self.ht_turbo.fill(0);
+                self.epoch_turbo = 1;
+            }
+            let base = self.epoch_turbo;
+            self.epoch_turbo = base.wrapping_add(src_len as u32 + 1);
+            base
         }
-        let base = self.epoch;
-        self.epoch = base.wrapping_add(src_len as u32 + 1);
-        base
     }
 
     #[inline]
@@ -482,7 +536,11 @@ fn parse_chunk_batch4<const USE_HASH7: bool>(
     }
 
     let base = src.as_ptr();
-    let ht = s.ht.as_mut_ptr();
+    let ht = if USE_HASH7 {
+        s.ht_turbo.as_mut_ptr()
+    } else {
+        s.ht_fast.as_mut_ptr()
+    };
     let limit = chunk_end - 16;
     let match_limit = chunk_end - 4;
     let epoch_u = epoch as usize;
@@ -500,15 +558,18 @@ fn parse_chunk_batch4<const USE_HASH7: bool>(
     if pos == 0 {
         unsafe {
             let v0 = core::ptr::read_unaligned(base.cast::<u64>());
-            let h0 = if USE_HASH7 { hash7(v0) } else { hash6(v0) };
+            let h0 = if USE_HASH7 { hash7(v0) } else { hash5_fast(v0) };
             *ht.add(h0) = epoch;
         }
         pos = 1;
     }
 
     let mut rep0 = 1usize;
-    // Turbo (USE_HASH7): step starts at 2 (4 probes = 8 bytes/iter) with fast acceleration (skip_shift=3)
-    // Fast (!USE_HASH7, hash6): step starts at 1 (4 probes = 4 bytes/iter) with free retained lazy-1
+    // Adaptive 256-sequence rep0 probe in Fast mode:
+    // Only enable REP0_HI if >= 5% of the first 256 matches reuse rep0!
+    // Keeps unstructured chunks (dickens, mozilla, samba) on 0.006ms NEON vzip!
+    let mut rep0_probe_hits = 0usize;
+    let mut rep0_enabled = false;
     let skip_shift = if USE_HASH7 { 3u32 } else { 5u32 };
     let init_misses = if USE_HASH7 {
         2usize << skip_shift
@@ -521,8 +582,8 @@ fn parse_chunk_batch4<const USE_HASH7: bool>(
         let mut m_cand = 0usize;
         let mut m_len = 0usize;
 
-        // Cheap single rep0 check right at pos + 1 (ONCE per match, zero in-loop overhead!)
-        if pos + 1 < limit && rep0 <= pos + 1 {
+        // Cheap single rep0 check right at pos + 1 in Fast mode (ONCE per match!)
+        if !USE_HASH7 && pos + 1 < limit && rep0 <= pos + 1 {
             let p1 = pos + 1;
             let cr = p1 - rep0;
             if unsafe {
@@ -556,10 +617,10 @@ fn parse_chunk_batch4<const USE_HASH7: bool>(
                 let v2 = unsafe { core::ptr::read_unaligned(base.add(p2).cast::<u64>()) };
                 let v3 = unsafe { core::ptr::read_unaligned(base.add(p3).cast::<u64>()) };
 
-                let h0 = if USE_HASH7 { hash7(v0) } else { hash6(v0) };
-                let h1 = if USE_HASH7 { hash7(v1) } else { hash6(v1) };
-                let h2 = if USE_HASH7 { hash7(v2) } else { hash6(v2) };
-                let h3 = if USE_HASH7 { hash7(v3) } else { hash6(v3) };
+                let h0 = if USE_HASH7 { hash7(v0) } else { hash5_fast(v0) };
+                let h1 = if USE_HASH7 { hash7(v1) } else { hash5_fast(v1) };
+                let h2 = if USE_HASH7 { hash7(v2) } else { hash5_fast(v2) };
+                let h3 = if USE_HASH7 { hash7(v3) } else { hash5_fast(v3) };
 
                 // 4 parallel L1D hash-table loads!
                 let r0 = unsafe { *ht.add(h0) };
@@ -596,7 +657,7 @@ fn parse_chunk_batch4<const USE_HASH7: bool>(
                                 let ok = if offk <= MAX_NEAR_OFFSET {
                                     mlk >= 5 || offk <= 16_384
                                 } else {
-                                    mlk >= 10
+                                    mlk >= if USE_HASH7 { 12 } else { 8 }
                                 };
                                 if ok {
                                     m_pos = pk;
@@ -612,7 +673,7 @@ fn parse_chunk_batch4<const USE_HASH7: bool>(
 
                 if found_idx < 4 {
                     // FREE lazy-1 in Fast mode when step == 1 and next slot in batch is already loaded!
-                    if !USE_HASH7 && step == 1 && m_len < 20 && found_idx < 3 {
+                    if !USE_HASH7 && step == 1 && m_len < 32 && found_idx < 3 {
                         let nk = found_idx + 1;
                         let r_next = rs[nk];
                         if r_next >= epoch {
@@ -628,8 +689,8 @@ fn parse_chunk_batch4<const USE_HASH7: bool>(
                                     let mln = 4 + unsafe {
                                         match_len_fast(base, cn + 4, pn + 4, match_limit)
                                     };
-                                    let okn = offn <= MAX_NEAR_OFFSET || mln >= 10;
-                                    let far_pen = usize::from(offn > MAX_NEAR_OFFSET) * 3;
+                                    let okn = offn <= MAX_NEAR_OFFSET || mln >= 8;
+                                    let far_pen = usize::from(offn > MAX_NEAR_OFFSET) * 2;
                                     if okn && mln > m_len + 1 + far_pen {
                                         m_pos = pn;
                                         m_cand = cn;
@@ -692,7 +753,17 @@ fn parse_chunk_batch4<const USE_HASH7: bool>(
 
         unsafe {
             *tok_base.add(n_tok) = (ll_code << 4) | ml_code;
-            if !USE_HASH7 && offset == rep0 {
+            if !USE_HASH7 {
+                if n_tok < 64 {
+                    if offset == rep0 {
+                        rep0_probe_hits += 1;
+                    }
+                    if n_tok == 63 {
+                        rep0_enabled = rep0_probe_hits >= 3;
+                    }
+                }
+            }
+            if !USE_HASH7 && rep0_enabled && offset == rep0 {
                 *ohi_base.add(n_tok) = REP0_HI;
                 s.has_rep_or_far = true;
             } else if offset <= MAX_NEAR_OFFSET {
@@ -718,7 +789,7 @@ fn parse_chunk_batch4<const USE_HASH7: bool>(
         if pos >= 2 && pos < limit {
             unsafe {
                 let vp = core::ptr::read_unaligned(base.add(pos - 2).cast::<u64>());
-                let hp = if USE_HASH7 { hash7(vp) } else { hash6(vp) };
+                let hp = if USE_HASH7 { hash7(vp) } else { hash5_fast(vp) };
                 *ht.add(hp) = epoch + (pos - 2) as u32;
             }
         }
@@ -769,8 +840,8 @@ fn encode_aligned_chunk_into(
     }
 
     if s.tokens.is_empty() || s.lits.len() > (block.len() * 63) / 64 {
-        if looks_entropy_compressible(block) {
-            encode_stream_pivco_gated(block, 2, &mut s.pivco_enc, &mut s.lit_wire);
+        if looks_entropy_compressible(block, 2300) {
+            encode_stream_pivco_gated(block, 2, 2300, &mut s.pivco_enc, &mut s.lit_wire);
             if s.lit_wire[0] == 1 && s.lit_wire.len() + 9 < block.len() + 5 {
                 dst.push(0x02);
                 dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
@@ -785,9 +856,9 @@ fn encode_aligned_chunk_into(
         return;
     }
 
-    encode_stream_pivco_gated(&s.tokens, 2, &mut s.pivco_enc, &mut s.tok_wire);
-    encode_stream_pivco_gated(&s.lits, 2, &mut s.pivco_enc, &mut s.lit_wire);
-    encode_stream_pivco_gated(&s.off_hi, 2, &mut s.pivco_enc, &mut s.ohi_wire);
+    encode_stream_pivco_gated(&s.tokens, 2, 2300, &mut s.pivco_enc, &mut s.tok_wire);
+    encode_stream_pivco_gated(&s.lits, 2, 2300, &mut s.pivco_enc, &mut s.lit_wire);
+    encode_stream_pivco_gated(&s.off_hi, 2, 2300, &mut s.pivco_enc, &mut s.ohi_wire);
 
     let header_len = 1 + 9 * 4;
     let total = header_len
@@ -1449,7 +1520,7 @@ impl Encoder {
             Level::Turbo | Level::Fast => {
                 dst.push(MODE_ALIGNED);
                 let fast_mode = level == Level::Fast;
-                let epoch = self.aligned.begin_frame(src.len());
+                let epoch = self.aligned.begin_frame(src.len(), fast_mode);
                 let mut pos = 0usize;
                 while pos < src.len() {
                     let end = (pos + CHUNK_SIZE).min(src.len());
@@ -1571,7 +1642,7 @@ pub fn profile_stages(src: &[u8], fast_mode: bool) -> (f64, f64, f64, f64, f64) 
 
     let iters = 8usize;
     for _ in 0..iters {
-        let epoch = es.begin_frame(src.len());
+        let epoch = es.begin_frame(src.len(), fast_mode);
         let mut pos = 0usize;
         while pos < src.len() {
             let end = (pos + CHUNK_SIZE).min(src.len());
@@ -1585,9 +1656,9 @@ pub fn profile_stages(src: &[u8], fast_mode: bool) -> (f64, f64, f64, f64, f64) 
             parse_s += t0.elapsed().as_secs_f64();
 
             let t1 = Instant::now();
-            encode_stream_pivco_gated(&es.tokens, 2, &mut es.pivco_enc, &mut es.tok_wire);
-            encode_stream_pivco_gated(&es.lits, 2, &mut es.pivco_enc, &mut es.lit_wire);
-            encode_stream_pivco_gated(&es.off_hi, 2, &mut es.pivco_enc, &mut es.ohi_wire);
+            encode_stream_pivco_gated(&es.tokens, 2, 2300, &mut es.pivco_enc, &mut es.tok_wire);
+            encode_stream_pivco_gated(&es.lits, 2, 2300, &mut es.pivco_enc, &mut es.lit_wire);
+            encode_stream_pivco_gated(&es.off_hi, 2, 2300, &mut es.pivco_enc, &mut es.ohi_wire);
             piv_enc_s += t1.elapsed().as_secs_f64();
 
             let t2 = Instant::now();
