@@ -277,12 +277,49 @@ fn main() {
     let quick = args.iter().any(|a| a == "--quick");
     let full = args.iter().any(|a| a == "--full");
     let summary_only = args.iter().any(|a| a == "--summary");
+    let profile_only = args.iter().any(|a| a == "--profile");
     let data_dir = args
         .iter()
         .skip(1)
         .find(|a| !a.starts_with('-'))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("../../../spiraldb/pivco/.bench-data/bytes"));
+
+    if profile_only {
+        println!("=== LZPC-FAST STAGE BREAKDOWN (1 MiB slice, ms) ===");
+        println!(
+            "{:<18} | {:>8} | {:>8} | {:>8} | {:>7} | {:>8} || {:>8} | {:>8}",
+            "Dataset", "Parse", "PivEnc", "PivDec", "Zip", "LzExec", "EncMiBs", "DecMiBs"
+        );
+        println!("{}", "-".repeat(94));
+        for fname in [
+            "silesia.dickens",
+            "silesia.xml",
+            "silesia.mozilla",
+            "silesia.samba",
+            "silesia.sao",
+            "hits.URL",
+            "ref.json_api.json",
+            "ref.cat-wiki.html",
+        ] {
+            let raw = fs::read(data_dir.join(fname)).unwrap();
+            let slice = &raw[..raw.len().min(1024 * 1024)];
+            let mib = slice.len() as f64 / (1024.0 * 1024.0);
+            let (p, pe, pd, z, lx) = lzpc::profile_stages(slice, true);
+            println!(
+                "{:<18} | {:>8.3} | {:>8.3} | {:>8.3} | {:>7.3} | {:>8.3} || {:>8.0} | {:>8.0}",
+                fname,
+                p,
+                pe,
+                pd,
+                z,
+                lx,
+                mib / ((p + pe) / 1000.0),
+                mib / ((pd + z + lx) / 1000.0),
+            );
+        }
+        return;
+    }
 
     let max_bytes: usize = if full {
         usize::MAX
