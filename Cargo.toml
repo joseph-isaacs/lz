@@ -10,6 +10,7 @@ pivco = { path = "../../../spiraldb/pivco", features = ["std"] }
 [dev-dependencies]
 zstd-safe = "8.4.0"
 zxc-compress = "1.0.3"
+zxc-compress-sys = "1.0.3"
 
 [profile.release]
 opt-level = 3

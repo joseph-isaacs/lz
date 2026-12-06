@@ -45,7 +45,7 @@ fn bench_zstd(path: &PathBuf, lvl: i32) -> (f64, f64, f64) {
 }
 
 fn main() {
-    let data_dir = PathBuf::from("../spiraldb/pivco/.bench-data/bytes");
+    let data_dir = PathBuf::from("../../../spiraldb/pivco/.bench-data/bytes");
     let stages_only = std::env::args().any(|a| a == "--stages");
     if stages_only {
         println!("=== TURBO 4-STAGE BREAKDOWN (1 MiB slice, ms & effective MB/s) ===");

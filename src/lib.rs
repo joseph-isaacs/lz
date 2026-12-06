@@ -13,6 +13,7 @@ pub mod fsst_pivco;
 pub mod int_stream;
 pub mod kraken_lz;
 pub mod lz_match;
+pub mod lzpc;
 pub mod lzsse_pivco;
 pub mod quad_lz;
 pub mod rolz_lz;
