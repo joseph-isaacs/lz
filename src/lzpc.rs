@@ -365,6 +365,10 @@ fn unpack_aligned_offsets_u32(
                 rep0 = o3;
                 lo_i += usize::from(!r3_f);
 
+                if (o0 == 0) | (o1 == 0) | (o2 == 0) | (o3 == 0) {
+                    return Err("lzpc zero offset".into());
+                }
+
                 *dst_ptr.add(i) = o0;
                 *dst_ptr.add(i + 1) = o1;
                 *dst_ptr.add(i + 2) = o2;
@@ -380,6 +384,9 @@ fn unpack_aligned_offsets_u32(
             let lo = unsafe { *lo_ptr.add(safe_idx) };
             let cand = ((hi as u32) << 8) | (lo as u32);
             let o = if is_rep { rep0 } else { cand };
+            if o == 0 {
+                return Err("lzpc zero offset".into());
+            }
             rep0 = o;
             lo_i += usize::from(!is_rep);
             unsafe {
@@ -420,6 +427,9 @@ fn unpack_aligned_offsets_u32(
             rep0 = v;
             v
         };
+        if o == 0 {
+            return Err("lzpc zero offset".into());
+        }
         unsafe {
             *dst_ptr.add(i) = o;
         }
@@ -1486,6 +1496,10 @@ fn decompress_aligned_into(
         }
     }
 
+    if in_pos != payload.len() {
+        dst.clear();
+        return Err("lzpc trailing bytes in frame".into());
+    }
     dst.truncate(orig_len);
     Ok(orig_len)
 }
@@ -1587,19 +1601,26 @@ impl Decoder {
             dst.clear();
             return Err("lzpc bad magic".into());
         }
-        let orig_len = u64::from_le_bytes(src[4..12].try_into().unwrap()) as usize;
+        let orig_len_u64 = u64::from_le_bytes(src[4..12].try_into().unwrap());
+        let orig_len = usize::try_from(orig_len_u64).map_err(|_| {
+            dst.clear();
+            "lzpc orig_len exceeds usize".to_string()
+        })?;
         let mode = src[12];
         let payload = &src[13..];
         match mode {
             MODE_ALIGNED => decompress_aligned_into(payload, orig_len, dst, &mut self.aligned),
-            MODE_KRAKEN => {
-                let n = kraken_lz::decompress_into_with_scratch(payload, dst, &mut self.kraken)?;
-                if n != orig_len {
+            MODE_KRAKEN => match kraken_lz::decompress_into_with_scratch(payload, dst, &mut self.kraken) {
+                Ok(n) if n == orig_len => Ok(n),
+                Ok(_) => {
                     dst.clear();
-                    return Err("lzpc kraken orig_len mismatch".into());
+                    Err("lzpc kraken orig_len mismatch".into())
                 }
-                Ok(n)
-            }
+                Err(e) => {
+                    dst.clear();
+                    Err(e)
+                }
+            },
             _ => {
                 dst.clear();
                 Err(format!("lzpc unknown mode {mode}"))
