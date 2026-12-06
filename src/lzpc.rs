@@ -33,6 +33,7 @@ const HASH_SIZE: usize = 1 << HASH_BITS;
 const HASH_SHIFT: u32 = 64 - HASH_BITS as u32;
 
 const PRIME5: u64 = 889_523_592_379;
+const PRIME6: u64 = 227_718_039_650_203; // Zstd's 6-byte multiplicative hash prime
 const PRIME7: u64 = 582_958_181_504_546_27;
 
 /// LZPC compression presets spanning the speed/ratio Pareto frontier.
@@ -49,8 +50,8 @@ pub enum Level {
 }
 
 #[inline(always)]
-fn hash5(v8: u64) -> usize {
-    (((v8 << 24).wrapping_mul(PRIME5)) >> HASH_SHIFT) as usize
+fn hash6(v8: u64) -> usize {
+    (((v8 << 16).wrapping_mul(PRIME6)) >> HASH_SHIFT) as usize
 }
 
 #[inline(always)]
@@ -159,7 +160,7 @@ fn looks_entropy_compressible(data: &[u8]) -> bool {
             sum_sq += cu * cu;
         }
     }
-    !(distinct >= 210 && sum_sq < 2000)
+    !(distinct >= 195 && sum_sq < 2400)
 }
 
 #[inline]
@@ -201,8 +202,14 @@ fn encode_stream_pivco_gated(
         return;
     }
     out.push(1);
-    enc.compress_into(data, ByteOptions::ph().with_segment_blocks(0), out)
-        .expect("pivco ph compress_into");
+    enc.compress_into(
+        data,
+        ByteOptions::ph()
+            .with_block_size(32_768)
+            .with_segment_blocks(0),
+        out,
+    )
+    .expect("pivco ph compress_into");
     let max_allowed = data.len() - (data.len() * min_save_pct) / 100;
     if out.len() >= max_allowed + 1 {
         out.clear();
@@ -300,7 +307,7 @@ fn zip_near_offsets_u16(off_lo: &[u8], off_hi: &[u8], out: &mut Vec<u16>) {
 }
 
 /// Byte-aligned unpack for chunks with `rep0` (`254`) and/or `far` (`255`) offsets.
-/// Zero bit-shifting, zero masks! Returns `max_off` for chunk-level bounds hoisting.
+/// Fast branchless `csel` path when `far_offs.is_empty()` (rep0-only)!
 #[inline]
 fn unpack_aligned_offsets_u32(
     off_hi: &[u8],
@@ -323,6 +330,29 @@ fn unpack_aligned_offsets_u32(
     let mut far_i = 0usize;
     let mut rep0 = 1u32;
     let mut max_off = 0u32;
+
+    if far_len == 0 && lo_len > 0 {
+        // Branchless `csel` fast loop for rep0-only chunks (zero branch mispredictions!)
+        let lo_last = lo_len - 1;
+        for i in 0..n {
+            let hi = unsafe { *hi_ptr.add(i) };
+            let is_rep = hi == REP0_HI;
+            let safe_idx = lo_i.min(lo_last);
+            let lo = unsafe { *lo_ptr.add(safe_idx) };
+            let cand = ((hi as u32) << 8) | (lo as u32);
+            let o = if is_rep { rep0 } else { cand };
+            rep0 = o;
+            lo_i += usize::from(!is_rep);
+            unsafe {
+                *dst_ptr.add(i) = o;
+            }
+            max_off = max_off.max(o);
+        }
+        if lo_i > lo_len {
+            return Err("lzpc off_lo OOB".into());
+        }
+        return Ok(max_off as usize);
+    }
 
     for i in 0..n {
         let hi = unsafe { *hi_ptr.add(i) };
@@ -470,16 +500,16 @@ fn parse_chunk_batch4<const USE_HASH7: bool>(
     if pos == 0 {
         unsafe {
             let v0 = core::ptr::read_unaligned(base.cast::<u64>());
-            let h0 = if USE_HASH7 { hash7(v0) } else { hash5(v0) };
+            let h0 = if USE_HASH7 { hash7(v0) } else { hash6(v0) };
             *ht.add(h0) = epoch;
         }
         pos = 1;
     }
 
     let mut rep0 = 1usize;
-    // Turbo (USE_HASH7): step starts at 2 (4 probes cover 8 bytes/iter!) and accelerates quickly
-    // Fast (!USE_HASH7): step starts at 1 (4 probes cover 4 bytes/iter!) with free retained lazy-1
-    let skip_shift = if USE_HASH7 { 4u32 } else { 5u32 };
+    // Turbo (USE_HASH7): step starts at 2 (4 probes = 8 bytes/iter) with fast acceleration (skip_shift=3)
+    // Fast (!USE_HASH7, hash6): step starts at 1 (4 probes = 4 bytes/iter) with free retained lazy-1
+    let skip_shift = if USE_HASH7 { 3u32 } else { 5u32 };
     let init_misses = if USE_HASH7 {
         2usize << skip_shift
     } else {
@@ -526,10 +556,10 @@ fn parse_chunk_batch4<const USE_HASH7: bool>(
                 let v2 = unsafe { core::ptr::read_unaligned(base.add(p2).cast::<u64>()) };
                 let v3 = unsafe { core::ptr::read_unaligned(base.add(p3).cast::<u64>()) };
 
-                let h0 = if USE_HASH7 { hash7(v0) } else { hash5(v0) };
-                let h1 = if USE_HASH7 { hash7(v1) } else { hash5(v1) };
-                let h2 = if USE_HASH7 { hash7(v2) } else { hash5(v2) };
-                let h3 = if USE_HASH7 { hash7(v3) } else { hash5(v3) };
+                let h0 = if USE_HASH7 { hash7(v0) } else { hash6(v0) };
+                let h1 = if USE_HASH7 { hash7(v1) } else { hash6(v1) };
+                let h2 = if USE_HASH7 { hash7(v2) } else { hash6(v2) };
+                let h3 = if USE_HASH7 { hash7(v3) } else { hash6(v3) };
 
                 // 4 parallel L1D hash-table loads!
                 let r0 = unsafe { *ht.add(h0) };
@@ -662,7 +692,7 @@ fn parse_chunk_batch4<const USE_HASH7: bool>(
 
         unsafe {
             *tok_base.add(n_tok) = (ll_code << 4) | ml_code;
-            if offset == rep0 {
+            if !USE_HASH7 && offset == rep0 {
                 *ohi_base.add(n_tok) = REP0_HI;
                 s.has_rep_or_far = true;
             } else if offset <= MAX_NEAR_OFFSET {
@@ -688,7 +718,7 @@ fn parse_chunk_batch4<const USE_HASH7: bool>(
         if pos >= 2 && pos < limit {
             unsafe {
                 let vp = core::ptr::read_unaligned(base.add(pos - 2).cast::<u64>());
-                let hp = if USE_HASH7 { hash7(vp) } else { hash5(vp) };
+                let hp = if USE_HASH7 { hash7(vp) } else { hash6(vp) };
                 *ht.add(hp) = epoch + (pos - 2) as u32;
             }
         }
