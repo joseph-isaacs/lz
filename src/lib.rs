@@ -69,6 +69,7 @@
 
 pub mod column;
 pub mod error;
+pub mod flat;
 mod matchfinder;
 mod pak;
 mod prefilter;

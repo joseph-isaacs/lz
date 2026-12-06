@@ -3,13 +3,14 @@ name = "lz-bench"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "4-suite benchmark harness for lz (transform vs LZ4/ZXC, pluggable Stage-3 matrix, 3D Pareto PVLZ vs Zstd/LZ4, and 4 KiB random-access RLZ/columnar)"
+description = "5-suite benchmark harness for lz (flat LZ vs Zstd/ZXC, transform vs LZ4/ZXC, pluggable Stage-3 matrix, 3D Pareto PVLZ vs Zstd/LZ4, and 4 KiB random-access RLZ/columnar)"
 
 [dependencies]
 lz = { path = ".." }
 lz4_flex = "0.13"
 pivco = { version = "0.1.0-unstable.1", features = ["std"] }
-zstd = "0.13"
+zstd = { version = "0.13", features = ["experimental"] }
+zstd-sys = { version = "2.2", features = ["experimental"] }
 zxc-compress = "1.0"
 
 [lints.rust]

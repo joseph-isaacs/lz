@@ -1252,8 +1252,7 @@ impl OptimalParser {
                     }
                 {
                     let max_l = rem.min(4096);
-                    let ml =
-                        2 + common_prefix_len(input, abs_p + 2, abs_p - rdis + 2, max_l - 2);
+                    let ml = 2 + common_prefix_len(input, abs_p + 2, abs_p - rdis + 2, max_l - 2);
                     let (nr0, nr1, nr2, cmd_b) = match rk {
                         0 => (st.r0, st.r1, st.r2, cmd_r0_b),
                         1 => (st.r1, st.r0, st.r2, cmd_r1_b),
@@ -1711,12 +1710,7 @@ fn pivco_opts() -> ByteOptions {
         .with_joint_effort(JointEffort::Plain)
 }
 
-fn encode_stream_pivco(
-    enc: &mut ByteEncoder,
-    src: &[u8],
-    tmp: &mut Vec<u8>,
-    dst: &mut Vec<u8>,
-) {
+fn encode_stream_pivco(enc: &mut ByteEncoder, src: &[u8], tmp: &mut Vec<u8>, dst: &mut Vec<u8>) {
     if src.len() < 48 {
         dst.extend_from_slice(&(src.len() as u32).to_le_bytes());
         dst.extend_from_slice(src);
@@ -1910,8 +1904,7 @@ impl UltraEncoderState {
             &mut self.seqs,
         );
         let h1 = collect_histograms(input, block_start, &self.seqs, tl1);
-        let exact_prices =
-            Prices::from_histograms(&h1.lit, &h1.cmd, &h1.off, &h1.ex_ll, &h1.ex_ml);
+        let exact_prices = Prices::from_histograms(&h1.lit, &h1.cmd, &h1.off, &h1.ex_ll, &h1.ex_ml);
 
         // 4. Pass 2: Sorted 3-Path Arrival-State DP using exact Pass 1 prices
         let trailing_lits = self.parser.parse_pass2_3path(
@@ -1924,8 +1917,7 @@ impl UltraEncoderState {
         );
 
         let h2 = collect_histograms(input, block_start, &self.seqs, trailing_lits);
-        self.prev_prices =
-            Prices::from_histograms(&h2.lit, &h2.cmd, &h2.off, &h2.ex_ll, &h2.ex_ml);
+        self.prev_prices = Prices::from_histograms(&h2.lit, &h2.cmd, &h2.off, &h2.ex_ll, &h2.ex_ml);
 
         // 5. Materialize command, offset, overflow-len, and all 5 literal stream models
         self.cmd_buf.clear();
@@ -2111,18 +2103,16 @@ impl UltraEncoderState {
             }
         }
 
-        let save_thresh =
-            if best_multi_mode == LIT_MODE_PREV4 || best_multi_mode == LIT_MODE_POS4 {
-                (self.cand_lit_a.len() / 64).max(128)
-            } else {
-                (self.cand_lit_a.len() / 128).max(64)
-            };
-        let (chosen_mode, use_b) =
-            if self.cand_lit_b.len() + save_thresh < self.cand_lit_a.len() {
-                (best_multi_mode, true)
-            } else {
-                (LIT_MODE_1, false)
-            };
+        let save_thresh = if best_multi_mode == LIT_MODE_PREV4 || best_multi_mode == LIT_MODE_POS4 {
+            (self.cand_lit_a.len() / 64).max(128)
+        } else {
+            (self.cand_lit_a.len() / 128).max(64)
+        };
+        let (chosen_mode, use_b) = if self.cand_lit_b.len() + save_thresh < self.cand_lit_a.len() {
+            (best_multi_mode, true)
+        } else {
+            (LIT_MODE_1, false)
+        };
 
         // 7. Assemble compressed block payload
         self.block_buf.clear();
@@ -2248,10 +2238,7 @@ fn decode_stream_pivco(
     max_raw_len: usize,
     pad_zeros: usize,
 ) -> Result<usize> {
-    pivco_ensure!(
-        *pos + 4 <= src.len(),
-        "PVLZ-Ultra truncated stream header"
-    );
+    pivco_ensure!(*pos + 4 <= src.len(), "PVLZ-Ultra truncated stream header");
     let hdr = u32::from_le_bytes([src[*pos], src[*pos + 1], src[*pos + 2], src[*pos + 3]]);
     *pos += 4;
     let is_pivco = (hdr & STREAM_PIVCO_FLAG) != 0;
@@ -2577,7 +2564,13 @@ unsafe fn exec_ultra_lit1_tail(
 }
 
 #[inline(always)]
-unsafe fn copy_match_fast_or_exact(out_ptr: *mut u8, out_pos: usize, block_end: usize, off: usize, ml: usize) {
+unsafe fn copy_match_fast_or_exact(
+    out_ptr: *mut u8,
+    out_pos: usize,
+    block_end: usize,
+    off: usize,
+    ml: usize,
+) {
     if off >= 16 && ml <= 16 && block_end - out_pos >= 16 {
         unsafe { copy16_neon(out_ptr.add(out_pos), out_ptr.add(out_pos - off)) };
     } else if off >= 32 && block_end - out_pos >= ml + 32 {
@@ -2668,7 +2661,10 @@ unsafe fn exec_ultra_pos4(
     );
     for _ in 0..trailing_lits {
         let ctx = out_pos & 3;
-        pivco_ensure!(lp[ctx] < lit_lens[ctx], "PVLZ-Ultra pos4 trailing underflow");
+        pivco_ensure!(
+            lp[ctx] < lit_lens[ctx],
+            "PVLZ-Ultra pos4 trailing underflow"
+        );
         unsafe { *out_ptr.add(out_pos) = *lptrs[ctx].add(lp[ctx]) };
         lp[ctx] += 1;
         out_pos += 1;
@@ -2899,8 +2895,7 @@ pub(crate) fn decode_pvlz_ultra_block(
     let lit_mode = bwire[5];
     pivco_ensure!(lit_mode <= LIT_MODE_PREV4, "Unknown PVLZ-Ultra lit_mode");
     let num_seqs = u32::from_le_bytes([bwire[6], bwire[7], bwire[8], bwire[9]]) as usize;
-    let trailing_lits =
-        u32::from_le_bytes([bwire[10], bwire[11], bwire[12], bwire[13]]) as usize;
+    let trailing_lits = u32::from_le_bytes([bwire[10], bwire[11], bwire[12], bwire[13]]) as usize;
 
     // Bomb resistance: validate block size, sequence, and trailing literal counts before allocations.
     pivco_ensure!(
@@ -2911,14 +2906,8 @@ pub(crate) fn decode_pvlz_ultra_block(
     );
 
     let mut s_pos = 14usize;
-    let cmd_len = decode_stream_pivco(
-        byte_dec,
-        bwire,
-        &mut s_pos,
-        &mut state.cmd_buf,
-        num_seqs,
-        0,
-    )?;
+    let cmd_len =
+        decode_stream_pivco(byte_dec, bwire, &mut s_pos, &mut state.cmd_buf, num_seqs, 0)?;
     pivco_ensure!(cmd_len == num_seqs, "PVLZ-Ultra cmd_len != num_seqs");
 
     let off_code_len = decode_stream_pivco(
@@ -2931,7 +2920,10 @@ pub(crate) fn decode_pvlz_ultra_block(
     )?;
 
     // Raw bits stream (padded with 16 zero bytes for safe unaligned u64 reads)
-    pivco_ensure!(s_pos + 4 <= bwire.len(), "Truncated PVLZ-Ultra raw_bits header");
+    pivco_ensure!(
+        s_pos + 4 <= bwire.len(),
+        "Truncated PVLZ-Ultra raw_bits header"
+    );
     let rb_len = u32::from_le_bytes([
         bwire[s_pos],
         bwire[s_pos + 1],
