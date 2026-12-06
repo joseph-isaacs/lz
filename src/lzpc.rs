@@ -43,7 +43,9 @@ const PRIME7: u64 = 582_958_181_504_546_27;
 /// LZPC compression presets spanning the speed/ratio Pareto frontier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
-    /// Fastest preset: 32 KiB L1D unrolled 4-way `hash7` + zero-copy raw `u16` offsets + 2x decode.
+    /// Ultra-fast decode preset (ZXC-class): zero-copy raw LZ (`flag 0x06`, off8/off16) + 4x NEON decode.
+    Hyper,
+    /// Fastest PIVCO preset: 32 KiB L1D unrolled 4-way `hash7` + zero-copy raw `u16` offsets + 2x decode.
     Turbo,
     /// Balanced fast preset: 64 KiB L1D unrolled 4-way `hash6` + free lazy-1 + adaptive rep0/far + PIVCO-PH.
     Fast,
@@ -51,6 +53,11 @@ pub enum Level {
     Balanced,
     /// Dense preset: Kraken-Dense with PIVCO.
     Dense,
+}
+
+#[inline(always)]
+fn hash6_turbo(v8: u64) -> usize {
+    (((v8 << 16).wrapping_mul(PRIME6)) >> TURBO_HASH_SHIFT) as usize
 }
 
 #[inline(always)]
@@ -449,7 +456,7 @@ struct FastAlignedEncodeScratch {
     lits: Vec<u8>,
     off_hi: Vec<u8>,
     off_lo: Vec<u8>,
-    off16_raw: Vec<u8>, // Turbo direct LE u16 bytes (zero off_hi PIVCO, zero vzip!)
+    off16_raw: Vec<u8>, // Turbo/Hyper direct LE u16 bytes (zero off_hi PIVCO, zero vzip!)
     far_offs: Vec<u8>,
     ll_ex: Vec<u8>,
     ml_ex: Vec<u8>,
@@ -689,6 +696,12 @@ fn parse_chunk_turbo(
 
         pos = p + ml;
         anchor = pos;
+        if pos >= 2 && pos < limit {
+            unsafe {
+                let vp = core::ptr::read_unaligned(base.add(pos - 2).cast::<u64>());
+                *ht.add(hash6_fast(vp)) = epoch + (pos - 2) as u32;
+            }
+        }
     }
 
     if anchor < chunk_end {
@@ -1110,6 +1123,496 @@ fn encode_aligned_chunk_into(
     dst.extend_from_slice(&s.far_offs);
     dst.extend_from_slice(&s.ll_ex);
     dst.extend_from_slice(&s.ml_ex);
+}
+
+/// Ultra-fast-decode `Hyper-SPL` parser (ZXC SPL-class):
+/// - 32 KiB L1D-resident 13-bit `hash6` 4-way batched parser (`step = 2`, 8 bytes/iter).
+/// - Requires `ml >= 5` so every 3-byte SPL sequence saves >= 2 bytes (fewer sequences = faster decode!).
+/// - Emits raw zero-copy `tokens`, `off8`/`off16`, unified `extras` (`s.ll_ex`), and raw `lits`.
+fn parse_chunk_hyper(
+    src: &[u8],
+    chunk_start: usize,
+    chunk_end: usize,
+    epoch: u32,
+    s: &mut FastAlignedEncodeScratch,
+) -> usize {
+    let chunk_len = chunk_end - chunk_start;
+    s.prepare_chunk(chunk_len);
+    if chunk_len <= 24 {
+        s.lits.extend_from_slice(&src[chunk_start..chunk_end]);
+        return 0;
+    }
+
+    let base = src.as_ptr();
+    let ht = s.ht_turbo.as_mut_ptr();
+    let limit = chunk_end - 16;
+    let match_limit = chunk_end - 4;
+    let epoch_u = epoch as usize;
+
+    let tok_base = s.tokens.as_mut_ptr();
+    let lit_base = s.lits.as_mut_ptr();
+    let off16_base = s.off16_raw.as_mut_ptr();
+    let mut n_tok = 0usize;
+    let mut n_lit = 0usize;
+    let mut max_off = 0usize;
+
+    let mut anchor = chunk_start;
+    let mut pos = chunk_start;
+    if pos == 0 {
+        unsafe {
+            let v0 = core::ptr::read_unaligned(base.cast::<u64>());
+            *ht.add(hash6_turbo(v0)) = epoch;
+        }
+        pos = 1;
+    }
+
+    while pos + 4 < limit {
+        let mut misses = 16usize; // starts at step = 2 (misses >> 3)
+        let mut m_pos = 0usize;
+        let mut m_cand = 0usize;
+
+        while pos + 4 < limit {
+            let step = misses >> 3;
+            let p0 = pos;
+            let p1 = pos + step;
+            let p2 = p1 + step;
+            let p3 = p2 + step;
+            if p3 >= limit {
+                break;
+            }
+
+            let v0 = unsafe { core::ptr::read_unaligned(base.add(p0).cast::<u64>()) };
+            let v1 = unsafe { core::ptr::read_unaligned(base.add(p1).cast::<u64>()) };
+            let v2 = unsafe { core::ptr::read_unaligned(base.add(p2).cast::<u64>()) };
+            let v3 = unsafe { core::ptr::read_unaligned(base.add(p3).cast::<u64>()) };
+
+            let h0 = hash6_turbo(v0);
+            let h1 = hash6_turbo(v1);
+            let h2 = hash6_turbo(v2);
+            let h3 = hash6_turbo(v3);
+
+            let r0 = unsafe { *ht.add(h0) };
+            let r1 = unsafe { *ht.add(h1) };
+            let r2 = unsafe { *ht.add(h2) };
+            let r3 = unsafe { *ht.add(h3) };
+            unsafe {
+                *ht.add(h0) = epoch + p0 as u32;
+                *ht.add(h1) = epoch + p1 as u32;
+                *ht.add(h2) = epoch + p2 as u32;
+                *ht.add(h3) = epoch + p3 as u32;
+            }
+
+            macro_rules! check_hyper {
+                ($r:expr, $p:expr, $v:expr) => {
+                    if $r >= epoch {
+                        let c = ($r as usize) - epoch_u;
+                        if c < $p && $p - c <= MAX_PURE_NEAR_OFFSET {
+                            let cv = unsafe {
+                                core::ptr::read_unaligned(base.add(c).cast::<u64>()).to_le()
+                            };
+                            // Require >= 5-byte match (eliminates 1-byte-saving 4B matches!)
+                            if ((cv ^ $v.to_le()) & 0x0000_00FF_FFFF_FFFFu64) == 0 {
+                                m_pos = $p;
+                                m_cand = c;
+                                break;
+                            }
+                        }
+                    }
+                };
+            }
+
+            check_hyper!(r0, p0, v0);
+            check_hyper!(r1, p1, v1);
+            check_hyper!(r2, p2, v2);
+            check_hyper!(r3, p3, v3);
+
+            misses += 6;
+            pos = p3 + step;
+        }
+
+        if m_pos == 0 {
+            break;
+        }
+
+        let mut p = m_pos;
+        let mut c = m_cand;
+        unsafe {
+            while p > anchor && c > 0 && *base.add(p - 1) == *base.add(c - 1) {
+                p -= 1;
+                c -= 1;
+            }
+        }
+        let ml = 5 + unsafe { match_len_fast(base, c + 5, p + 5, match_limit) };
+        let offset = p - c;
+        let ll = p - anchor;
+        if offset > max_off {
+            max_off = offset;
+        }
+
+        if ll > 0 {
+            unsafe {
+                if ll <= 16 {
+                    let v = core::ptr::read_unaligned(base.add(anchor).cast::<[u8; 16]>());
+                    core::ptr::write_unaligned(lit_base.add(n_lit).cast::<[u8; 16]>(), v);
+                } else {
+                    core::ptr::copy_nonoverlapping(base.add(anchor), lit_base.add(n_lit), ll);
+                }
+            }
+            n_lit += ll;
+        }
+
+        let ll_code = if ll < 15 {
+            ll as u8
+        } else {
+            push_varlen(&mut s.ll_ex, ll - 15);
+            15u8
+        };
+        let ml_m4 = ml - 4;
+        let ml_code = if ml_m4 < 15 {
+            ml_m4 as u8
+        } else {
+            push_varlen(&mut s.ll_ex, ml_m4 - 15);
+            15u8
+        };
+
+        unsafe {
+            *tok_base.add(n_tok) = (ll_code << 4) | ml_code;
+            let om1 = ((offset - 1) as u16).to_le();
+            core::ptr::write_unaligned(off16_base.add(n_tok * 2).cast::<u16>(), om1);
+            n_tok += 1;
+        }
+
+        pos = p + ml;
+        anchor = pos;
+    }
+
+    if anchor < chunk_end {
+        let rem = chunk_end - anchor;
+        unsafe {
+            core::ptr::copy_nonoverlapping(base.add(anchor), lit_base.add(n_lit), rem);
+        }
+        n_lit += rem;
+    }
+
+    unsafe {
+        s.tokens.set_len(n_tok);
+        s.lits.set_len(n_lit);
+        s.off16_raw.set_len(n_tok * 2);
+    }
+    max_off
+}
+
+fn encode_hyper_chunk_into(
+    src: &[u8],
+    chunk_start: usize,
+    chunk_end: usize,
+    epoch: u32,
+    s: &mut FastAlignedEncodeScratch,
+    dst: &mut Vec<u8>,
+) {
+    let block = &src[chunk_start..chunk_end];
+
+    if block.len() >= 16
+        && block[0] == block[block.len() - 1]
+        && block[0] == block[block.len() / 2]
+        && is_all_equal(block)
+    {
+        dst.push(0x03);
+        dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        dst.push(block[0]);
+        return;
+    }
+
+    let max_off = parse_chunk_hyper(src, chunk_start, chunk_end, epoch, s);
+    let n_seqs = s.tokens.len();
+    if n_seqs == 0 {
+        dst.push(0x00);
+        dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        dst.extend_from_slice(block);
+        return;
+    }
+
+    let off8 = max_off <= 256;
+    let off_bytes_len = if off8 { n_seqs } else { n_seqs * 2 };
+    let header_len = 2 + 4 * 4;
+    let total = header_len + n_seqs + off_bytes_len + s.ll_ex.len() + s.lits.len();
+    // Skip LZ on nearly-incompressible chunks (< 4.7% savings) -> raw memcpy (35+ GB/s decode!)
+    if total >= (block.len() * 61) / 64 || total >= block.len() + 5 {
+        dst.push(0x00);
+        dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        dst.extend_from_slice(block);
+        return;
+    }
+
+    dst.reserve(total);
+    dst.push(0x06);
+    dst.push(u8::from(off8));
+    dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&(n_seqs as u32).to_le_bytes());
+    dst.extend_from_slice(&(s.lits.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&(s.ll_ex.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&s.tokens);
+    if off8 {
+        for i in 0..n_seqs {
+            dst.push(s.off16_raw[i * 2]);
+        }
+    } else {
+        dst.extend_from_slice(&s.off16_raw);
+    }
+    dst.extend_from_slice(&s.ll_ex);
+    dst.extend_from_slice(&s.lits);
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn copy_match_overlap_cold(dst: *mut u8, off: usize, ml: usize, rem_dst: usize) {
+    unsafe {
+        if rem_dst >= ml + 32 {
+            copy_match_simd(dst, off, ml);
+        } else {
+            for j in 0..ml {
+                *dst.add(j) = *dst.add(j).sub(off);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn copy16_fast(dst: *mut u8, src: *const u8) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::{vld1q_u8, vst1q_u8};
+        vst1q_u8(dst, vld1q_u8(src));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        core::ptr::copy_nonoverlapping(src, dst, 16);
+    }
+}
+
+/// ZXC-class SWAR 4x-unrolled zero-copy LZ execution loop (`flag 0x06`, `Result<(), &'static str>`):
+/// - ZERO `String` allocation / drop glue inside the hot loop!
+/// - ONE SWAR check `(t4 & (t4 >> 1) & (t4 >> 2) & (t4 >> 3) & 0x1111_1111) == 0` verifies
+///   ALL 8 nibbles of ALL 4 sequences have `ll < 15 && ml < 19` at once!
+/// - Zero-branch NEON `vld1q_u8`/`vst1q_u8` 16B copies, zero post-threshold offset checks!
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn execute_hyper_spl<const OFF8: bool>(
+    dst_ptr: *mut u8,
+    out_base: usize,
+    blen: usize,
+    tokens: &[u8],
+    offsets: &[u8],
+    extras: &[u8],
+    lits: &[u8],
+) -> Result<(), &'static str> {
+    let n_seqs = tokens.len();
+    let lits_n = lits.len();
+    let tok_ptr = tokens.as_ptr();
+    let off_ptr = offsets.as_ptr();
+    let lit_ptr = lits.as_ptr();
+    let off_step: usize = if OFF8 { 1 } else { 2 };
+    let off_span: usize = if OFF8 { 256 } else { 65_536 };
+
+    let mut out_pos = out_base;
+    let block_end = out_base + blen;
+    let mut lit_pos = 0usize;
+    let mut ex_i = 0usize;
+    let mut i = 0usize;
+
+    // 4 inline SPL sequences consume <= 4*14 + 16 = 72 B lits (reserve 80 B)
+    // and write <= 4*(14 + 18) + 32 = 160 B dst (reserve 192 B).
+    macro_rules! run_spl_4x {
+        ($check_off:expr, $stop_pos:expr) => {
+            if n_seqs - i >= 4 && block_end - out_pos >= 192 && lits_n - lit_pos >= 80 {
+                unsafe {
+                    let mut dst_p = dst_ptr.add(out_pos);
+                    let safe_dst_end = dst_ptr.add(block_end - 192);
+                    let stop_dst = dst_ptr.add($stop_pos);
+                    let mut lit_p = lit_ptr.add(lit_pos);
+                    let safe_lit_end = lit_ptr.add(lits_n - 80);
+                    let mut tok_p = tok_ptr.add(i);
+                    let tok_end_4 = tok_ptr.add(n_seqs - 4);
+                    let mut off_p = off_ptr.add(i * off_step);
+
+                    macro_rules! fast_seq {
+                        ($ll:expr, $ml:expr, $off:expr) => {{
+                            let ll = $ll;
+                            let ml = 4 + $ml;
+                            let off = $off;
+                            copy16_fast(dst_p, lit_p);
+                            lit_p = lit_p.add(ll);
+                            dst_p = dst_p.add(ll);
+                            if $check_off {
+                                let cur_out = dst_p.offset_from(dst_ptr) as usize;
+                                if off > cur_out {
+                                    return Err("lzpc hyper match offset OOB");
+                                }
+                            }
+                            if off >= 16 {
+                                let msrc = dst_p.sub(off);
+                                copy16_fast(dst_p, msrc);
+                                if ml > 16 {
+                                    copy16_fast(dst_p.add(16), msrc.add(16));
+                                }
+                            } else {
+                                copy_match_overlap_cold(dst_p, off, ml, 64);
+                            }
+                            dst_p = dst_p.add(ml);
+                        }};
+                    }
+
+                    while tok_p <= tok_end_4
+                        && dst_p <= safe_dst_end
+                        && lit_p <= safe_lit_end
+                        && (!$check_off || dst_p < stop_dst)
+                    {
+                        let t4 = core::ptr::read_unaligned(tok_p.cast::<u32>()).to_le();
+                        // SWAR check: true iff NO nibble in t4 is 0xF (all 4 ll < 15 && all 4 ml_c < 15)!
+                        if (t4 & (t4 >> 1) & (t4 >> 2) & (t4 >> 3) & 0x1111_1111) == 0 {
+                            let o4: u64 = if OFF8 {
+                                let mut x =
+                                    core::ptr::read_unaligned(off_p.cast::<u32>()).to_le() as u64;
+                                x = (x | (x << 16)) & 0x0000_FFFF_0000_FFFFu64;
+                                (x | (x << 8)) & 0x00FF_00FF_00FF_00FFu64
+                            } else {
+                                core::ptr::read_unaligned(off_p.cast::<u64>()).to_le()
+                            };
+
+                            fast_seq!(((t4 >> 4) & 0xF) as usize, (t4 & 0xF) as usize, 1 + (o4 & 0xFFFF) as usize);
+                            fast_seq!(((t4 >> 12) & 0xF) as usize, ((t4 >> 8) & 0xF) as usize, 1 + ((o4 >> 16) & 0xFFFF) as usize);
+                            fast_seq!(((t4 >> 20) & 0xF) as usize, ((t4 >> 16) & 0xF) as usize, 1 + ((o4 >> 32) & 0xFFFF) as usize);
+                            fast_seq!((t4 >> 28) as usize, ((t4 >> 24) & 0xF) as usize, 1 + (o4 >> 48) as usize);
+
+                            tok_p = tok_p.add(4);
+                            off_p = off_p.add(4 * off_step);
+                            continue;
+                        }
+
+                        // Single-sequence escape handling (advances by 1)
+                        let ll_c = ((t4 >> 4) & 0xF) as usize;
+                        let ml_c = (t4 & 0xF) as usize;
+                        let off = 1 + if OFF8 {
+                            *off_p as usize
+                        } else {
+                            core::ptr::read_unaligned(off_p.cast::<u16>()).to_le() as usize
+                        };
+                        tok_p = tok_p.add(1);
+                        off_p = off_p.add(off_step);
+
+                        let ll = if ll_c < 15 {
+                            copy16_fast(dst_p, lit_p);
+                            ll_c
+                        } else {
+                            let v = read_varlen(extras, &mut ex_i)
+                                .map_err(|_| "lzpc hyper varlen OOB")?;
+                            let ll = 15 + v;
+                            let cur_lit = lit_p.offset_from(lit_ptr) as usize;
+                            let cur_out = dst_p.offset_from(dst_ptr) as usize;
+                            if ll > lits_n - cur_lit || ll > block_end - cur_out {
+                                return Err("lzpc hyper lit OOB");
+                            }
+                            if lits_n - cur_lit >= ll + 16 && block_end - cur_out >= ll + 16 {
+                                wildcopy_16(dst_p, lit_p, ll);
+                            } else {
+                                core::ptr::copy_nonoverlapping(lit_p, dst_p, ll);
+                            }
+                            ll
+                        };
+                        lit_p = lit_p.add(ll);
+                        dst_p = dst_p.add(ll);
+
+                        let cur_out2 = dst_p.offset_from(dst_ptr) as usize;
+                        if $check_off && off > cur_out2 {
+                            return Err("lzpc hyper match offset OOB");
+                        }
+                        let ml = if ml_c < 15 {
+                            4 + ml_c
+                        } else {
+                            let v = read_varlen(extras, &mut ex_i)
+                                .map_err(|_| "lzpc hyper varlen OOB")?;
+                            19 + v
+                        };
+                        let rem_dst = block_end - cur_out2;
+                        if ml > rem_dst {
+                            return Err("lzpc hyper match OOB");
+                        }
+                        if off >= 16 && rem_dst >= ml + 32 {
+                            copy_match_simd(dst_p, off, ml);
+                        } else {
+                            copy_match_overlap_cold(dst_p, off, ml, rem_dst);
+                        }
+                        dst_p = dst_p.add(ml);
+                    }
+
+                    out_pos = dst_p.offset_from(dst_ptr) as usize;
+                    lit_pos = lit_p.offset_from(lit_ptr) as usize;
+                    i = tok_p.offset_from(tok_ptr) as usize;
+                }
+            }
+        };
+    }
+
+    if out_pos < off_span {
+        run_spl_4x!(true, off_span.min(block_end));
+    }
+    if out_pos >= off_span {
+        run_spl_4x!(false, block_end);
+    }
+
+    // Phase C: Checked 1x tail
+    while i < n_seqs {
+        let tok = unsafe { *tok_ptr.add(i) };
+        let ll_c = (tok >> 4) as usize;
+        let ml_c = (tok & 0x0F) as usize;
+        let ll = if ll_c < 15 {
+            ll_c
+        } else {
+            15 + read_varlen(extras, &mut ex_i).map_err(|_| "lzpc hyper tail varlen OOB")?
+        };
+        if ll > 0 {
+            if ll > lits_n - lit_pos || ll > block_end - out_pos {
+                return Err("lzpc hyper tail lit OOB");
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(lit_ptr.add(lit_pos), dst_ptr.add(out_pos), ll);
+            }
+            lit_pos += ll;
+            out_pos += ll;
+        }
+        let ml = if ml_c < 15 {
+            4 + ml_c
+        } else {
+            19 + read_varlen(extras, &mut ex_i).map_err(|_| "lzpc hyper tail varlen OOB")?
+        };
+        let off = 1 + if OFF8 {
+            unsafe { *off_ptr.add(i) as usize }
+        } else {
+            unsafe { core::ptr::read_unaligned(off_ptr.add(i * 2).cast::<u16>()).to_le() as usize }
+        };
+        if off > out_pos || ml > block_end - out_pos {
+            return Err("lzpc hyper tail match OOB");
+        }
+        unsafe {
+            copy_match_overlap_cold(dst_ptr.add(out_pos), off, ml, block_end - out_pos);
+        }
+        out_pos += ml;
+        i += 1;
+    }
+
+    if ex_i != extras.len() {
+        return Err("lzpc hyper trailing extras bytes");
+    }
+    let rem = lits_n - lit_pos;
+    if out_pos + rem != block_end {
+        return Err("lzpc hyper block tail mismatch");
+    }
+    if rem > 0 {
+        unsafe {
+            core::ptr::copy_nonoverlapping(lit_ptr.add(lit_pos), dst_ptr.add(out_pos), rem);
+        }
+    }
+    Ok(())
 }
 
 struct FastAlignedDecodeScratch {
@@ -1886,6 +2389,52 @@ fn decompress_aligned_into(
                 out_base += blen;
                 Ok(())
             })(),
+            0x06 => (|| {
+                // Hyper-SPL zero-copy raw LZ (ZXC-class SWAR 4x NEON decoder!)
+                if in_pos + 17 > payload.len() {
+                    return Err("lzpc truncated hyper block header".into());
+                }
+                let hflags = payload[in_pos];
+                if hflags > 1 {
+                    return Err("lzpc unknown hyper flags".into());
+                }
+                let off8 = hflags == 1;
+                let blen = u32::from_le_bytes(payload[in_pos + 1..in_pos + 5].try_into().unwrap()) as usize;
+                let n_seqs = u32::from_le_bytes(payload[in_pos + 5..in_pos + 9].try_into().unwrap()) as usize;
+                let lit_len = u32::from_le_bytes(payload[in_pos + 9..in_pos + 13].try_into().unwrap()) as usize;
+                let ex_len = u32::from_le_bytes(payload[in_pos + 13..in_pos + 17].try_into().unwrap()) as usize;
+                in_pos += 17;
+
+                if blen > CHUNK_SIZE || n_seqs > blen / 4 || lit_len > blen || out_base + blen > orig_len {
+                    return Err("lzpc hyper block header bounds invalid".into());
+                }
+                let off_bytes_len = if off8 { n_seqs } else { n_seqs * 2 };
+                let need = n_seqs
+                    .checked_add(off_bytes_len)
+                    .and_then(|v| v.checked_add(ex_len))
+                    .and_then(|v| v.checked_add(lit_len))
+                    .ok_or("lzpc hyper header overflow")?;
+                if need > payload.len() - in_pos {
+                    return Err("lzpc hyper payload OOB".into());
+                }
+                let tokens = &payload[in_pos..in_pos + n_seqs];
+                in_pos += n_seqs;
+                let offsets = &payload[in_pos..in_pos + off_bytes_len];
+                in_pos += off_bytes_len;
+                let extras = &payload[in_pos..in_pos + ex_len];
+                in_pos += ex_len;
+                let lits = &payload[in_pos..in_pos + lit_len];
+                in_pos += lit_len;
+
+                let r = if off8 {
+                    execute_hyper_spl::<true>(dst.as_mut_ptr(), out_base, blen, tokens, offsets, extras, lits)
+                } else {
+                    execute_hyper_spl::<false>(dst.as_mut_ptr(), out_base, blen, tokens, offsets, extras, lits)
+                };
+                r.map_err(String::from)?;
+                out_base += blen;
+                Ok(())
+            })(),
             _ => Err(format!("lzpc unknown block flag {flag}")),
         };
         if let Err(e) = res {
@@ -1929,6 +2478,17 @@ impl Encoder {
         dst.extend_from_slice(&MAGIC);
         dst.extend_from_slice(&(src.len() as u64).to_le_bytes());
         match level {
+            Level::Hyper => {
+                dst.push(MODE_ALIGNED);
+                let epoch = self.aligned.begin_frame(src.len(), false);
+                let mut pos = 0usize;
+                while pos < src.len() {
+                    let end = (pos + CHUNK_SIZE).min(src.len());
+                    encode_hyper_chunk_into(src, pos, end, epoch, &mut self.aligned, dst);
+                    pos = end;
+                }
+                dst.len()
+            }
             Level::Turbo | Level::Fast => {
                 dst.push(MODE_ALIGNED);
                 let fast_mode = level == Level::Fast;
@@ -2204,7 +2764,7 @@ mod tests {
         let mut dbuf = Vec::new();
 
         for (name, data) in payloads {
-            for level in [Level::Turbo, Level::Fast, Level::Balanced] {
+            for level in [Level::Hyper, Level::Turbo, Level::Fast, Level::Balanced] {
                 let cn = enc.compress_into(&data, &mut cbuf, level);
                 let dn = dec.decompress_into(&cbuf[..cn], &mut dbuf).unwrap_or_else(|e| {
                     panic!("lzpc {level:?} {name} decode failed: {e}")

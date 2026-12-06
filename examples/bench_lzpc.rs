@@ -358,6 +358,7 @@ fn main() {
         "zxc -5 (cmp)",
         "zxc -6 (den)",
         "zxc -7 (ult)",
+        "lzpc-hyper",
         "lzpc-turbo",
         "lzpc-fast",
         "lzpc-balanced",
@@ -384,9 +385,10 @@ fn main() {
                 4 => bench_zxc("zxc -5 (cmp)", slice, zxc::Level::Compact, trials, min_window),
                 5 => bench_zxc("zxc -6 (den)", slice, zxc::Level::Density, trials, min_window),
                 6 => bench_zxc("zxc -7 (ult)", slice, zxc::Level::Ultra, trials, min_window),
-                7 => bench_lzpc("lzpc-turbo", slice, lzpc::Level::Turbo, trials, min_window),
-                8 => bench_lzpc("lzpc-fast", slice, lzpc::Level::Fast, trials, min_window),
-                9 => bench_lzpc("lzpc-balanced", slice, lzpc::Level::Balanced, trials, min_window),
+                7 => bench_lzpc("lzpc-hyper", slice, lzpc::Level::Hyper, trials, min_window),
+                8 => bench_lzpc("lzpc-turbo", slice, lzpc::Level::Turbo, trials, min_window),
+                9 => bench_lzpc("lzpc-fast", slice, lzpc::Level::Fast, trials, min_window),
+                10 => bench_lzpc("lzpc-balanced", slice, lzpc::Level::Balanced, trials, min_window),
                 _ => unreachable!(),
             };
             rows[ci] = Some(r);
