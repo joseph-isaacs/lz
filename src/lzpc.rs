@@ -1443,9 +1443,8 @@ fn encode_hyper_chunk_into(
     emit_hyper_adaptive_block(block, max_off, n_esc, true, s, dst);
 }
 
-#[cold]
-#[inline(never)]
-unsafe fn wildcopy_32_neon_tail(mut dst: *mut u8, mut src: *const u8, rem: usize) {
+#[inline(always)]
+unsafe fn wildcopy_32_neon_inline(mut dst: *mut u8, mut src: *const u8, rem: usize) {
     unsafe {
         let end = dst.add(rem);
         while dst < end {
@@ -1459,21 +1458,16 @@ unsafe fn wildcopy_32_neon_tail(mut dst: *mut u8, mut src: *const u8, rem: usize
 
 #[cold]
 #[inline(never)]
-unsafe fn copy_match_long_neon(dst: *mut u8, off: usize, rem: usize) {
+unsafe fn wildcopy_32_neon_cold(dst: *mut u8, src: *const u8, rem: usize) {
     unsafe {
-        let msrc = dst.sub(off);
-        if off >= 32 {
-            wildcopy_32_neon_tail(dst, msrc, rem);
-        } else {
-            wildcopy_16(dst, msrc, rem);
-        }
+        wildcopy_32_neon_inline(dst, src, rem);
     }
 }
 
-/// ZXC PAK-class SWAR 4x-unrolled zero-copy LZ execution loop (`flag 0x08`):
-/// - Packs all 8 `(ll8, ml8)` bytes of 4 sequences into ONE `u64` and checks `!= 0xFF` in 4 ops!
-/// - Uses NEON `copy16_fast` for `ll <= 16` and `ml <= 32`, and `wildcopy_32_neon_tail` for `ml > 32`!
-/// - Zero `String` drop glue, zero entropy decoding, zero post-64K offset bounds checks!
+/// ZXC PAK-class SWAR 2x-unrolled zero-copy LZ execution loop (`flag 0x08`):
+/// - Loads 2 packed 32-bit sequences in ONE `u64` and checks all 4 `(ll8, ml8)` bytes != 0xFF in 4 ALU ops!
+/// - Inline NEON `copy16_fast` + inline `wildcopy_32_neon_tail` (no `#[cold]` penalty on 15-36% `ml > 32`!).
+/// - Compact 2x loop keeps branch predictor & L1I hot on large 5-8 MiB files!
 /// # Safety
 /// `dst_ptr` must be valid for writes in `out_base..out_base + blen + 32` and reads in `0..out_base`.
 /// `seqs_bytes.len()` must be `>= n_seqs * 4`.
@@ -1498,25 +1492,25 @@ unsafe fn execute_hyper_pak(
     let mut ex_i = 0usize;
     let mut i = 0usize;
 
-    // 4 inline PAK sequences (ll <= 254, ml <= 258) consume <= 4*254 + 32 = 1048 lits (reserve 1088)
-    // and write <= 4*(254 + 258) + 64 = 2112 dst bytes (reserve 2144).
-    const DST_MARGIN_4X: usize = 2144;
-    const LIT_MARGIN_4X: usize = 1088;
+    // 2 inline PAK sequences (ll <= 254, ml <= 258) consume <= 2*254 + 32 = 540 lits (reserve 576)
+    // and write <= 2*(254 + 258) + 64 = 1088 dst bytes (reserve 1120).
+    const DST_MARGIN_2X: usize = 1120;
+    const LIT_MARGIN_2X: usize = 576;
 
-    macro_rules! run_pak_4x {
+    macro_rules! run_pak_2x {
         ($check_off:expr, $stop_pos:expr) => {
-            if n_seqs - i >= 4
-                && block_end - out_pos >= DST_MARGIN_4X
-                && lits_n - lit_pos >= LIT_MARGIN_4X
+            if n_seqs - i >= 2
+                && block_end - out_pos >= DST_MARGIN_2X
+                && lits_n - lit_pos >= LIT_MARGIN_2X
             {
                 unsafe {
                     let mut dst_p = dst_ptr.add(out_pos);
-                    let safe_dst_end = dst_ptr.add(block_end - DST_MARGIN_4X);
+                    let safe_dst_end = dst_ptr.add(block_end - DST_MARGIN_2X);
                     let stop_dst = dst_ptr.add($stop_pos);
                     let mut lit_p = lit_ptr.add(lit_pos);
-                    let safe_lit_end = lit_ptr.add(lits_n - LIT_MARGIN_4X);
+                    let safe_lit_end = lit_ptr.add(lits_n - LIT_MARGIN_2X);
                     let mut sp = seq_ptr.add(i * 4);
-                    let sp_end_4 = seq_ptr.add((n_seqs - 4) * 4);
+                    let sp_end_2 = seq_ptr.add((n_seqs - 2) * 4);
 
                     macro_rules! fast_pak_seq {
                         ($s:expr) => {{
@@ -1525,12 +1519,11 @@ unsafe fn execute_hyper_pak(
                             let ml = 4 + (((s >> 16) & 0xFF) as usize);
                             let off = 1 + (s & 0xFFFF) as usize;
 
+                            // Unconditional 32B literal copy eliminates the `ll > 16` branch misprediction!
                             copy16_fast(dst_p, lit_p);
-                            if ll > 16 {
-                                copy16_fast(dst_p.add(16), lit_p.add(16));
-                                if ll > 32 {
-                                    wildcopy_32_neon_tail(dst_p.add(32), lit_p.add(32), ll - 32);
-                                }
+                            copy16_fast(dst_p.add(16), lit_p.add(16));
+                            if ll > 32 {
+                                wildcopy_32_neon_cold(dst_p.add(32), lit_p.add(32), ll - 32);
                             }
                             lit_p = lit_p.add(ll);
                             dst_p = dst_p.add(ll);
@@ -1541,45 +1534,39 @@ unsafe fn execute_hyper_pak(
                                     return Err("lzpc pak match offset OOB");
                                 }
                             }
-                            if off >= 16 {
+                            if off >= 32 {
+                                // Unconditional 32B match copy eliminates the ~50/50 `ml > 16` branch!
                                 let msrc = dst_p.sub(off);
                                 copy16_fast(dst_p, msrc);
-                                if ml > 16 {
-                                    copy16_fast(dst_p.add(16), msrc.add(16));
-                                    if ml > 32 {
-                                        copy_match_long_neon(dst_p.add(32), off, ml - 32);
-                                    }
+                                copy16_fast(dst_p.add(16), msrc.add(16));
+                                if ml > 32 {
+                                    wildcopy_32_neon_inline(dst_p.add(32), msrc.add(32), ml - 32);
                                 }
                             } else {
-                                copy_match_overlap_cold(dst_p, off, ml, 512);
+                                copy_match_overlap_fast(dst_p, off, ml);
                             }
                             dst_p = dst_p.add(ml);
                         }};
                     }
 
-                    while sp <= sp_end_4
+                    while sp <= sp_end_2
                         && dst_p <= safe_dst_end
                         && lit_p <= safe_lit_end
                         && (!$check_off || dst_p < stop_dst)
                     {
                         let p01 = core::ptr::read_unaligned(sp.cast::<u64>()).to_le();
-                        let p23 = core::ptr::read_unaligned(sp.add(8).cast::<u64>()).to_le();
-                        // Pack all 8 (ll8, ml8) bytes of 4 sequences into ONE u64 and check none == 0xFF!
-                        let hi01 = (p01 >> 16) & 0x0000_FFFF_0000_FFFFu64;
-                        let hi23 = (p23 >> 16) & 0x0000_FFFF_0000_FFFFu64;
-                        let packed_hm = hi01 | (hi23 << 16);
-                        let has_255 = (((packed_hm & 0x7F7F_7F7F_7F7F_7F7F)
-                            + 0x0101_0101_0101_0101)
-                            & packed_hm
-                            & 0x8080_8080_8080_8080)
+                        // Check all 4 (ll8, ml8) bytes in p01 != 0xFF in 4 ALU ops!
+                        let x = p01 & 0xFFFF_0000_FFFF_0000u64;
+                        let has_255 = (((x & 0x7F7F_0000_7F7F_0000)
+                            + 0x0101_0000_0101_0000)
+                            & x
+                            & 0x8080_0000_8080_0000)
                             != 0;
 
                         if !has_255 {
                             fast_pak_seq!(p01 as u32);
                             fast_pak_seq!((p01 >> 32) as u32);
-                            fast_pak_seq!(p23 as u32);
-                            fast_pak_seq!((p23 >> 32) as u32);
-                            sp = sp.add(16);
+                            sp = sp.add(8);
                             continue;
                         }
 
@@ -1634,10 +1621,10 @@ unsafe fn execute_hyper_pak(
     }
 
     if out_pos < 65_536 {
-        run_pak_4x!(true, 65_536usize.min(block_end));
+        run_pak_2x!(true, 65_536usize.min(block_end));
     }
     if out_pos >= 65_536 {
-        run_pak_4x!(false, block_end);
+        run_pak_2x!(false, block_end);
     }
 
     // Checked 1x tail
@@ -1692,7 +1679,13 @@ unsafe fn execute_hyper_pak(
     Ok(())
 }
 
-#[cold]
+#[inline(never)]
+unsafe fn copy_match_overlap_fast(dst: *mut u8, off: usize, ml: usize) {
+    unsafe {
+        copy_match_simd(dst, off, ml);
+    }
+}
+
 #[inline(never)]
 unsafe fn copy_match_overlap_cold(dst: *mut u8, off: usize, ml: usize, rem_dst: usize) {
     unsafe {
@@ -1778,14 +1771,12 @@ fn execute_hyper_spl<const OFF8: bool>(
                                     return Err("lzpc hyper match offset OOB");
                                 }
                             }
-                            if off >= 16 {
+                            if off >= 32 {
                                 let msrc = dst_p.sub(off);
                                 copy16_fast(dst_p, msrc);
-                                if ml > 16 {
-                                    copy16_fast(dst_p.add(16), msrc.add(16));
-                                }
+                                copy16_fast(dst_p.add(16), msrc.add(16));
                             } else {
-                                copy_match_overlap_cold(dst_p, off, ml, 64);
+                                copy_match_overlap_fast(dst_p, off, ml);
                             }
                             dst_p = dst_p.add(ml);
                         }};
@@ -2090,14 +2081,12 @@ fn execute_lz_u16_bytes(
                     dst_p = dst_p.add(ll0);
                     let off0 = 1 + (o2 & 0xFFFF) as usize;
                     let mlen0 = 4 + ml0;
-                    if off0 >= 16 {
+                    if off0 >= 32 {
                         let msrc = dst_p.sub(off0);
                         copy16_fast(dst_p, msrc);
-                        if mlen0 > 16 {
-                            copy16_fast(dst_p.add(16), msrc.add(16));
-                        }
+                        copy16_fast(dst_p.add(16), msrc.add(16));
                     } else {
-                        copy_match_overlap_cold(dst_p, off0, mlen0, 64);
+                        copy_match_overlap_fast(dst_p, off0, mlen0);
                     }
                     dst_p = dst_p.add(mlen0);
 
@@ -2107,14 +2096,12 @@ fn execute_lz_u16_bytes(
                     dst_p = dst_p.add(ll1);
                     let off1 = 1 + (o2 >> 16) as usize;
                     let mlen1 = 4 + ml1;
-                    if off1 >= 16 {
+                    if off1 >= 32 {
                         let msrc = dst_p.sub(off1);
                         copy16_fast(dst_p, msrc);
-                        if mlen1 > 16 {
-                            copy16_fast(dst_p.add(16), msrc.add(16));
-                        }
+                        copy16_fast(dst_p.add(16), msrc.add(16));
                     } else {
-                        copy_match_overlap_cold(dst_p, off1, mlen1, 64);
+                        copy_match_overlap_fast(dst_p, off1, mlen1);
                     }
                     dst_p = dst_p.add(mlen1);
 

@@ -1,22 +1,27 @@
-# LZPC Empirical Learnings, Dead-Ends, and Ratio/Speed Roadmap (Rounds 0–20 + Hyper + Compact)
+# LZPC Empirical Learnings, Dead-Ends, and Ratio/Speed Roadmap (Rounds 0–25 + Hyper-PAK + 7-Tier Ladder)
 
-This document captures hard-won empirical lessons from 20+ optimization rounds and 6 Codex safety/fairness audits of `lzpc` (`src/lzpc.rs`) on Apple M3 Max (ARM64 NEON), benchmarked single-threaded with reusable contexts against **Zstd 1.6.0** and **ZXC 1.0.3** across 16 real-world files (`--quick` 1 MiB/file cap = 12.42 MiB; `--full` untruncated = 71.43 MiB).
+This document captures hard-won empirical lessons from 25+ optimization rounds and 9 Codex safety/fairness audits of `lzpc` (`src/lzpc.rs`) on Apple M3 Max (ARM64 NEON), benchmarked single-threaded with reusable contexts against **Zstd 1.6.0** and **ZXC 1.0.3** across 16 real-world files (`--quick` 1 MiB/file cap = 12.42 MiB; `--full` untruncated = 71.43 MiB).
 
 ---
 
-## 1. The LZPC Multi-Tier Codec Family
+## 1. The LZPC 7-Tier Codec Family (Verified, Audit #9)
 
-No single preset can dominate every point on the `(Encode, Decode, Ratio)` Pareto frontier. LZPC provides a unified container (`LZPD`) with specialized codecs for distinct workloads:
+No single preset can dominate every point on the `(Encode, Decode, Ratio)` Pareto frontier. LZPC provides a unified container (`LZPD`) with 7 specialized codecs:
 
-| Preset | Wire Mode / Flags | Target Niche | `--quick` Size | `--full` Size | `--quick` Enc/Dec (GMean) | `--full` Enc/Dec (GMean) |
-|---|---|---|---:|---:|---:|---:|
-| **`Hyper`** | `0x06` zero-copy raw SPL (`off8`/`off16`) + `0x03`/`0x00` | ZXC-class decode, faster enc than `zxc -1` | 43.2% | 46.0% | **1,558 / 10,298** | **1,252 / 7,134** |
-| **`Turbo`** | `0x04` direct zero-copy LE `u16` + PIVCO-PH `tok`/`lits` | Fastest entropy-coded tier (beats `zstd -1` enc + 2× dec) | 36.6% | 39.5% | 1,143 / 5,990 | 977 / 4,253 |
-| **`Fast`** | `0x01` NEON `vzip` / `0x05` rep+far + PIVCO-PH | Zstd-1 competitor (matches `zxc -6` size at 34× faster enc) | 32.0% | 33.7% | 820 / 5,363 | 724 / 3,778 |
-| **`Compact`** | `0x05`/`0x01` + 2 MiB `hash4`-chain + lazy2 + PIVCO-PH | Beats `zstd -1` / targets `zstd -3` size at ~1.5–1.9× `zstd -3` dec | 29.6% | 30.4% | 75 / 4,781 | 56 / 3,270 |
-| **`Balanced`** | `MODE_KRAKEN` (FastOpt + PIVCO) | Beats `zstd -3` (−6.2% full) & `zxc -7` (−11.1% full) | 27.5% | 28.0% | 70 / 2,081 | 65 / 1,684 |
-| **`Dense`** | `MODE_KRAKEN` (Dense + PIVCO) | Archival high-ratio tier | < 26.5% | < 27.0% | — | — |
-| *Planned: `Seekable`* | 4–64 KiB Superblocks + hoisted dict/PIVCO trees | $O(1)$ random-access analytics / columnar storage | — | — | — | — |
+| Preset | Wire Mode / Flags | Target Niche | `--quick` Size | `--full` Size | `--quick` GMean Enc/Dec | `--full` GMean Enc/Dec | `--full` Agg Dec |
+|---|---|---|---:|---:|---:|---:|---:|
+| **`Hyper`** | Adaptive `0x06` SPL / `0x08` PAK (>5% esc) + 2× branchless 32B NEON | **ZXC-3 beater** (beats `zxc -1` enc, beats `zxc -3` GMean dec on `--quick` & `--full`!) | 45.2% | 48.2% | **1,679 / 17,834** | **1,468 / 14,438** | **11,446** |
+| **`Hyper+`** | 64 KiB `hash5` step=1 + lazy-1 + adaptive `0x06`/`0x08` (>18% esc) | **Smaller than `zxc -3`** (−1.31 MB full) at 2× faster enc, beats `zxc -7` dec | 39.5% | 40.9% | **1,123 / 12,365** | **1,056 / 9,459** | **7,269** |
+| **`Turbo`** | `0x04` direct zero-copy LE `u16` + PIVCO-PH `tok`/`lits` | Fastest entropy-coded tier (beats `zstd -1` enc + ~2× dec) | 36.6% | 39.5% | 1,317 / 6,963 | 1,201 / 5,248 | 3,543 |
+| **`Fast`** | `0x01` NEON `vzip` / `0x05` 3-slot rep+far + PIVCO-PH | Matches `zxc -6` size at 52× faster enc | 31.9% | 33.7% | 932 / 5,902 | 858 / 4,633 | 3,211 |
+| **`Default`** | 2-way 128 KiB `hash5` + lazy-1 + rep-boundary gate + PIVCO-PH | **Beats `zstd -1` size** (−391 KB full) & `zxc -6` (−1.05 MB) | 30.9% | 32.4% | 376 / 4,923 | 371 / 3,916 | 2,731 |
+| **`Compact`** | 648 KiB NEON 16-way row hash + lazy-2 + 3-slot reps + PIVCO-PH | **Beats `zxc -7` size** (−503 KB full) at 10× faster enc | 29.9% | 30.8% | 118 / 4,883 | 119 / 3,836 | 2,588 |
+| **`Balanced`** | `MODE_KRAKEN` (FastOpt + 32 KiB PIVCO-PH) | **Beats `zstd -3` size** (−1.41 MB full) & `zxc -7` (−2.64 MB) | 27.5% | 28.0% | 73 / 2,342 | 77 / 2,062 | 1,390 |
+| **`Dense`** | `MODE_KRAKEN` (Dense + PIVCO-PH) | Archival high-ratio tier | < 26.5% | < 27.0% | — | — | — |
+| *Reference: `zstd -1`* | — | — | 31.0% | 32.9% | 1,048 / 3,223 | 990 / 2,933 | 2,115 |
+| *Reference: `zstd -3`* | — | — | 29.1% | 29.8% | 668 / 2,932 | 647 / 2,661 | 1,848 |
+| *Reference: `zxc -1`* | — | — | 51.1% | 53.7% | 1,551 / 19,226 | 1,372 / 18,218 | 18,072 |
+| *Reference: `zxc -3`* | — | — | 40.4% | 42.7% | 546 / 14,806 | 511 / 13,220 | 11,452 |
 
 ---
 
@@ -53,9 +58,13 @@ No single preset can dominate every point on the `(Encode, Decode, Ratio)` Paret
 | `ByteOptions::pha()` on 32 KiB LZPC streams | rANS header overhead on 32 KiB blocks outweighed gain; `ByteOptions::ph()` was strictly smaller AND faster | +7 KB larger and slower decode on `Compact` |
 | Ungated `flag 0x07` `sub`-literals (64 B threshold) | Fired on marginal chunks with scalar 1× sub-decode loop; must gate `sub`-literals to ≥ 6.25% literal savings | Dropped `Compact` decode `1.84× → 1.43×` until gated |
 
-### Latest Additions (`Compact` NEON 16-Way Row Hash + `flag 0x07` `sub`-Literals)
-- **NEON 16-way tag-filtered row hash** (`COMPACT_ROW_BITS = 13`, 648 KiB L2-resident, 6 NEON ops via `vceqq_u8` + `vaddv_u8`): replaced the 8.25 MiB hash4-chain (13× less scratch memory), boosted `Compact` Agg encode **+49%** (`49 → 75 MiB/s`) and decode to **1.84× `zstd -3`**.
-- **Adaptive `sub`-literals (`flag 0x07`)**: uses NEON `vaddq_u8` (`copy_sub_literals_simd`) gated at ≥ 6.25% literal-stream savings so structured binary chunks benefit without slowing down text decode.
+### Latest Breakthroughs (Adaptive `SPL`/`PAK` + Branchless 32-Byte NEON, Audits #7–#9)
+- **Adaptive `SPL` (`0x06`) vs `PAK` (`0x08`) per chunk**: `PAK` packs `(ll8 << 24) | (ml8 << 16) | (off - 1)` into one 32-bit word (`ll < 255`, `ml < 259`), eliminating 4-bit nibble escapes on chunks where `0x06` escapes exceed 5% (`Hyper`) or 18% (`HyperPlus`).
+- **Branchless 32-byte NEON copies in `execute_hyper_pak` / `execute_hyper_spl` / `execute_lz_u16_bytes`**:
+  - Profiling `--full` showed `silesia.xml` (`avML = 21.2`), `hits.Title` (`avML = 32.6`), and `hits.URL` (`avML = 40.1`, 36.3% `ml > 32`) were burning 15–20 cycles/seq on ~50/50 `ll > 16`, `ml > 16`, and `#[cold] copy_match_long_neon` branches.
+  - Replacing `if ll > 16` and `if ml > 16` with unconditional 32-byte NEON copies (`2 × copy16_fast`, ~1 cycle on M3 Max) + inline 32B match tail (`wildcopy_32_neon_inline`) + cold literal tail (`wildcopy_32_neon_cold`) + compact 2× SWAR loop jumped `silesia.xml` **+61%**, `silesia.samba` **+46%**, `hits.Title` **+39%**, `hits.URL` **+38%**, and `lzpc-hyper` `--full` Agg Dec **+24.4%** (`9,199 → 11,446 MiB/s`, tying `zxc -3` Agg and beating `zxc -3` GMean by +9.2%)!
+- **NEON 16-way tag-filtered row hash** (`COMPACT_ROW_BITS = 13`, 648 KiB L2-resident, 6 NEON ops via `vceqq_u8` + `vaddv_u8`): replaced the 8.25 MiB hash4-chain (13× less scratch memory), boosted `Compact` Agg encode **+110%** (`56 → 119 MiB/s`) and decode to **1.44× `zstd -3`**.
+- **3-slot repeat offsets (`rep0/rep1/rep2`)** in `flag 0x05` + rep-boundary gating (`pos <= anchor + 4`) drove `Default` below `zstd -1` and `Compact` below `zxc -7`.
 
 ---
 

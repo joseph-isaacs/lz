@@ -278,12 +278,133 @@ fn main() {
     let full = args.iter().any(|a| a == "--full");
     let summary_only = args.iter().any(|a| a == "--summary");
     let profile_only = args.iter().any(|a| a == "--profile");
+    let hyper_profile = args.iter().any(|a| a == "--hyper-profile");
     let data_dir = args
         .iter()
         .skip(1)
         .find(|a| !a.starts_with('-'))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("../../../spiraldb/pivco/.bench-data/bytes"));
+
+    if hyper_profile {
+        let corpus = [
+            "silesia.dickens",
+            "silesia.xml",
+            "silesia.mozilla",
+            "silesia.samba",
+            "silesia.sao",
+            "silesia.nci",
+            "silesia.mr",
+            "hits.URL",
+            "hits.Title",
+            "ref.json_api.json",
+            "ref.log_apache.log",
+            "ref.source_c.c",
+            "ref.csv_numeric.csv",
+            "ref.dna_fasta.fa",
+            "ref.cat-wiki.html",
+            "ref.gzip_random.gz",
+        ];
+        let max_b = if full { usize::MAX } else { 1024 * 1024 };
+        let trials = 3;
+        let min_w = Duration::from_millis(35);
+        println!(
+            "{:<18} | {:>6} | {:>5} {:>6} {:>6} | {:>5} {:>6} {:>6} | {:>3}/{:>3}/{:>3} | {:>6} {:>4} {:>5} {:>5} {:>5}",
+            "Dataset", "SizeKB",
+            "zxc1%", "z1Dec", "z3Dec",
+            "hyp%", "hEnc", "hDec",
+            "raw", "spl", "pak",
+            "seqs/M", "avML", "o<16%", "ll16%", "ml32%"
+        );
+        println!("{}", "-".repeat(118));
+        for fname in corpus {
+            let raw = fs::read(data_dir.join(fname)).unwrap();
+            let slice = &raw[..raw.len().min(max_b)];
+            let z1 = bench_zxc("zxc-1", slice, zxc::Level::Fastest, trials, min_w);
+            let z3 = bench_zxc("zxc-3", slice, zxc::Level::Default, trials, min_w);
+            let hyp = bench_lzpc("lzpc-hyper", slice, lzpc::Level::Hyper, trials, min_w);
+            let mut enc = lzpc::Encoder::new();
+            let mut comp = Vec::new();
+            enc.compress_into(slice, &mut comp, lzpc::Level::Hyper);
+            // Parse chunk flags from LZPD frame (4 magic + 8 orig_len + 1 mode = 13)
+            let mut pos = 13usize;
+            let (mut n_raw, mut n_spl, mut n_pak) = (0usize, 0usize, 0usize);
+            let (mut tot_seqs, mut tot_ml, mut n_o16, mut n_ll16, mut n_ml32) = (0usize, 0usize, 0usize, 0usize, 0usize);
+            while pos < comp.len() {
+                let flag = comp[pos];
+                pos += 1;
+                match flag {
+                    0x00 => {
+                        let blen = u32::from_le_bytes(comp[pos..pos + 4].try_into().unwrap()) as usize;
+                        pos += 4 + blen;
+                        n_raw += 1;
+                    }
+                    0x03 => {
+                        pos += 5;
+                        n_raw += 1;
+                    }
+                    0x06 => {
+                        let off8 = comp[pos] != 0;
+                        let n_seqs = u32::from_le_bytes(comp[pos + 5..pos + 9].try_into().unwrap()) as usize;
+                        let lit_len = u32::from_le_bytes(comp[pos + 9..pos + 13].try_into().unwrap()) as usize;
+                        let ex_len = u32::from_le_bytes(comp[pos + 13..pos + 17].try_into().unwrap()) as usize;
+                        let tok_s = pos + 17;
+                        let off_s = tok_s + n_seqs;
+                        let off_bytes = if off8 { n_seqs } else { n_seqs * 2 };
+                        for i in 0..n_seqs {
+                            let t = comp[tok_s + i];
+                            let ll = (t >> 4) as usize;
+                            let ml = 4 + (t & 0xF) as usize;
+                            let off = 1 + if off8 { comp[off_s + i] as usize } else { u16::from_le_bytes(comp[off_s + i*2..off_s + i*2 + 2].try_into().unwrap()) as usize };
+                            tot_ml += ml;
+                            if off < 16 { n_o16 += 1; }
+                            if ll >= 15 { n_ll16 += 1; }
+                            if ml >= 19 { n_ml32 += 1; }
+                        }
+                        tot_seqs += n_seqs;
+                        pos += 17 + n_seqs + off_bytes + ex_len + lit_len;
+                        n_spl += 1;
+                    }
+                    0x08 => {
+                        let n_seqs = u32::from_le_bytes(comp[pos + 4..pos + 8].try_into().unwrap()) as usize;
+                        let lit_len = u32::from_le_bytes(comp[pos + 8..pos + 12].try_into().unwrap()) as usize;
+                        let ex_len = u32::from_le_bytes(comp[pos + 12..pos + 16].try_into().unwrap()) as usize;
+                        let seq_s = pos + 16;
+                        for i in 0..n_seqs {
+                            let w = u32::from_le_bytes(comp[seq_s + i*4..seq_s + i*4 + 4].try_into().unwrap());
+                            let ll = (w >> 24) as usize;
+                            let ml = 4 + ((w >> 16) & 0xFF) as usize;
+                            let off = 1 + (w & 0xFFFF) as usize;
+                            tot_ml += ml;
+                            if off < 16 { n_o16 += 1; }
+                            if ll > 16 { n_ll16 += 1; }
+                            if ml > 32 { n_ml32 += 1; }
+                        }
+                        tot_seqs += n_seqs;
+                        pos += 16 + n_seqs * 4 + ex_len + lit_len;
+                        n_pak += 1;
+                    }
+                    _ => break,
+                }
+            }
+            let seqs_per_mib = tot_seqs as f64 / (slice.len() as f64 / (1024.0 * 1024.0));
+            let denom = tot_seqs.max(1) as f64;
+            println!(
+                "{:<18} | {:>6} | {:>4.1}% {:>6.0} {:>6.0} | {:>4.1}% {:>6.0} {:>6.0} | {:>3}/{:>3}/{:>3} | {:>6.0} {:>4.1} {:>4.1}% {:>4.1}% {:>4.1}%",
+                fname,
+                slice.len() / 1024,
+                100.0 * z1.comp_bytes as f64 / slice.len() as f64, z1.dec_mib_s, z3.dec_mib_s,
+                100.0 * hyp.comp_bytes as f64 / slice.len() as f64, hyp.enc_mib_s, hyp.dec_mib_s,
+                n_raw, n_spl, n_pak,
+                seqs_per_mib,
+                tot_ml as f64 / denom,
+                100.0 * n_o16 as f64 / denom,
+                100.0 * n_ll16 as f64 / denom,
+                100.0 * n_ml32 as f64 / denom,
+            );
+        }
+        return;
+    }
 
     if profile_only {
         println!("=== LZPC-FAST STAGE BREAKDOWN (1 MiB slice, ms) ===");
