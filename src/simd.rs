@@ -263,6 +263,7 @@ pub(crate) unsafe fn prefetch_l1(ptr: *const u8) {
     }
 }
 
+#[allow(dead_code)]
 #[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 pub(crate) unsafe fn prefetch_l1(_ptr: *const u8) {}
