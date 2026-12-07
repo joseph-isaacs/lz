@@ -1716,7 +1716,9 @@ pub(crate) fn encode_pvlz_v7_block_raw(
         if lit_qbits <= 26 && 24 + raw_est_bytes < lz_wire_len {
             enc.stream_tmp.clear();
             let pure_opts = if level == LzPivcoLevel::Fast {
-                ByteOptions::ph().with_block_size(MAX_BYTE_BLOCK_SIZE)
+                ByteOptions::ph()
+                    .with_block_size(MAX_BYTE_BLOCK_SIZE)
+                    .with_sampled_histograms(true)
             } else {
                 ByteOptions::pha().with_block_size(MAX_BYTE_BLOCK_SIZE)
             };

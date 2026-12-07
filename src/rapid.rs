@@ -370,7 +370,8 @@ pub(crate) fn encode_pvlz_rapid_block<const ENTROPY: bool>(
     if ENTROPY {
         let ph7 = ByteOptions::ph()
             .with_max_depth(7)
-            .with_block_size(MAX_BYTE_BLOCK_SIZE);
+            .with_block_size(MAX_BYTE_BLOCK_SIZE)
+            .with_sampled_histograms(true);
         if lit_total >= 512 && estimate_lit_quarter_bits(&[&enc.literals]) <= 27 {
             enc.stream_tmp.clear();
             if enc
@@ -413,7 +414,8 @@ pub(crate) fn encode_pvlz_rapid_block<const ENTROPY: bool>(
     if ENTROPY {
         let ph7 = ByteOptions::ph()
             .with_max_depth(7)
-            .with_block_size(MAX_BYTE_BLOCK_SIZE);
+            .with_block_size(MAX_BYTE_BLOCK_SIZE)
+            .with_sampled_histograms(true);
         let raw_est_bytes = (block_len * (lit_qbits.clamp(4, 32) as usize)) >> 5;
         if lit_qbits <= 26 && 24 + raw_est_bytes < rapid_wire_len {
             let mut pure_tmp = Vec::new();
