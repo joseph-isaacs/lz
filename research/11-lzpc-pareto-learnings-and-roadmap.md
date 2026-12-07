@@ -4,24 +4,25 @@ This document captures hard-won empirical lessons from 25+ optimization rounds a
 
 ---
 
-## 1. The LZPC 7-Tier Codec Family (Verified, Audit #9)
+## 1. The LZPC 7-Tier Codec Family (Verified, Audit #10)
 
 No single preset can dominate every point on the `(Encode, Decode, Ratio)` Pareto frontier. LZPC provides a unified container (`LZPD`) with 7 specialized codecs:
 
 | Preset | Wire Mode / Flags | Target Niche | `--quick` Size | `--full` Size | `--quick` GMean Enc/Dec | `--full` GMean Enc/Dec | `--full` Agg Dec |
 |---|---|---|---:|---:|---:|---:|---:|
-| **`Hyper`** | Adaptive `0x06` SPL / `0x08` PAK (>5% esc) + 2× branchless 32B NEON | **ZXC-3 beater** (beats `zxc -1` enc, beats `zxc -3` GMean dec on `--quick` & `--full`!) | 45.2% | 48.2% | **1,679 / 17,834** | **1,468 / 14,438** | **11,446** |
-| **`Hyper+`** | 64 KiB `hash5` step=1 + lazy-1 + adaptive `0x06`/`0x08` (>18% esc) | **Smaller than `zxc -3`** (−1.31 MB full) at 2× faster enc, beats `zxc -7` dec | 39.5% | 40.9% | **1,123 / 12,365** | **1,056 / 9,459** | **7,269** |
-| **`Turbo`** | `0x04` direct zero-copy LE `u16` + PIVCO-PH `tok`/`lits` | Fastest entropy-coded tier (beats `zstd -1` enc + ~2× dec) | 36.6% | 39.5% | 1,317 / 6,963 | 1,201 / 5,248 | 3,543 |
-| **`Fast`** | `0x01` NEON `vzip` / `0x05` 3-slot rep+far + PIVCO-PH | Matches `zxc -6` size at 52× faster enc | 31.9% | 33.7% | 932 / 5,902 | 858 / 4,633 | 3,211 |
-| **`Default`** | 2-way 128 KiB `hash5` + lazy-1 + rep-boundary gate + PIVCO-PH | **Beats `zstd -1` size** (−391 KB full) & `zxc -6` (−1.05 MB) | 30.9% | 32.4% | 376 / 4,923 | 371 / 3,916 | 2,731 |
-| **`Compact`** | 648 KiB NEON 16-way row hash + lazy-2 + 3-slot reps + PIVCO-PH | **Beats `zxc -7` size** (−503 KB full) at 10× faster enc | 29.9% | 30.8% | 118 / 4,883 | 119 / 3,836 | 2,588 |
-| **`Balanced`** | `MODE_KRAKEN` (FastOpt + 32 KiB PIVCO-PH) | **Beats `zstd -3` size** (−1.41 MB full) & `zxc -7` (−2.64 MB) | 27.5% | 28.0% | 73 / 2,342 | 77 / 2,062 | 1,390 |
+| **`Hyper`** | Adaptive `0x06` SPL / `0x08` PAK (>5% esc) + outlined 2× branchless 32B NEON | **98% of `zxc -1` quick dec, beats `zxc -3` GMean dec on `--quick` & `--full`**, beats `zxc -1` enc | 45.2% | 48.2% | **1,774 / 18,748** | **1,423 / 13,440** | **10,902** |
+| **`Hyper+`** | 64 KiB `hash5` step=1 + lazy-1 + adaptive `0x06`/`0x08` (>12% esc) | **Smaller than `zxc -3`** (−754 KB full) at 2× enc, **beats `zxc -6` & `zxc -7` GMean dec**! | 40.2% | 41.7% | **1,189 / 13,858** | **1,007 / 9,763** | **7,887** |
+| **`Turbo`** | `0x04` direct zero-copy LE `u16` + PIVCO-PH `tok`/`lits` | Fastest entropy-coded tier (beats `zstd -1` enc + ~2× dec) | 36.6% | 39.5% | 1,417 / 7,021 | 1,133 / 4,879 | 3,422 |
+| **`Fast`** | `0x01` NEON `vzip` / `0x05` 3-slot rep+far + PIVCO-PH | Matches `zxc -6` size at 51× faster enc | 31.9% | 33.7% | 978 / 6,125 | 817 / 4,312 | 3,070 |
+| **`Default`** | 2-way 128 KiB `hash5` + lazy-1 + rep-boundary gate + PIVCO-PH | **Beats `zstd -1` size** (−391 KB full) & `zxc -6` (−1.05 MB) | 30.9% | 32.4% | 395 / 5,181 | 367 / 3,743 | 2,613 |
+| **`Compact`** | 648 KiB NEON 16-way row hash + lazy-2 + 3-slot reps + PIVCO-PH | **Beats `zxc -7` size** (−503 KB full) at 10× faster enc | 29.9% | 30.8% | 124 / 5,127 | 118 / 3,727 | 2,539 |
+| **`Balanced`** | `MODE_KRAKEN` (FastOpt + 32 KiB PIVCO-PH) | **Beats `zstd -3` size** (−1.41 MB full) & `zxc -7` (−2.64 MB) | 27.5% | 28.0% | 80 / 2,446 | 75 / 2,036 | 1,408 |
 | **`Dense`** | `MODE_KRAKEN` (Dense + PIVCO-PH) | Archival high-ratio tier | < 26.5% | < 27.0% | — | — | — |
-| *Reference: `zstd -1`* | — | — | 31.0% | 32.9% | 1,048 / 3,223 | 990 / 2,933 | 2,115 |
-| *Reference: `zstd -3`* | — | — | 29.1% | 29.8% | 668 / 2,932 | 647 / 2,661 | 1,848 |
-| *Reference: `zxc -1`* | — | — | 51.1% | 53.7% | 1,551 / 19,226 | 1,372 / 18,218 | 18,072 |
-| *Reference: `zxc -3`* | — | — | 40.4% | 42.7% | 546 / 14,806 | 511 / 13,220 | 11,452 |
+| *Reference: `zstd -1`* | — | — | 31.0% | 32.9% | 1,114 / 3,313 | 936 / 2,749 | 2,042 |
+| *Reference: `zstd -3`* | — | — | 29.1% | 29.8% | 719 / 3,054 | 632 / 2,553 | 1,814 |
+| *Reference: `zxc -1`* | — | — | 51.1% | 53.7% | 1,657 / 19,106 | 1,319 / 16,780 | 16,466 |
+| *Reference: `zxc -3`* | — | — | 40.4% | 42.7% | 571 / 15,583 | 494 / 12,422 | 10,912 |
+| *Reference: `zxc -6`* | — | — | 31.2% | 33.8% | 17 / 13,173 | 16 / 9,575 | 8,407 |
 
 ---
 

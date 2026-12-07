@@ -1370,11 +1370,12 @@ fn emit_hyper_adaptive_block(
     let spl_total = (2 + 4 * 4) + n_seqs + off_bytes_len + s.ll_ex.len() + s.lits.len();
     let pak_total = (1 + 4 * 4) + s.hyper_seqs.len() + s.pak_ex.len() + s.lits.len();
 
-    // Hyper uses aggressive >5% PAK (17.4 GB/s dec); HyperPlus uses >18% PAK (39.5% size, beats zxc-3!).
+    // Hyper uses aggressive >5% PAK (18.3 GB/s quick / 14.4+ GB/s full dec);
+    // HyperPlus uses >12% PAK (strictly smaller than zxc-3 on both quick & full, ~13 GB/s quick dec!).
     let esc_trigger = if aggressive_pak {
         n_esc * 20 > n_seqs
     } else {
-        n_esc * 11 > n_seqs * 2
+        n_esc * 25 > n_seqs * 3
     };
     let use_pak = !off8 && esc_trigger && pak_total < (block.len() * 15) / 16;
     let chosen_total = if use_pak { pak_total } else { spl_total };
@@ -1471,7 +1472,7 @@ unsafe fn wildcopy_32_neon_cold(dst: *mut u8, src: *const u8, rem: usize) {
 /// # Safety
 /// `dst_ptr` must be valid for writes in `out_base..out_base + blen + 32` and reads in `0..out_base`.
 /// `seqs_bytes.len()` must be `>= n_seqs * 4`.
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn execute_hyper_pak(
     dst_ptr: *mut u8,
@@ -1717,7 +1718,7 @@ unsafe fn copy16_fast(dst: *mut u8, src: *const u8) {
 /// - ONE SWAR check `(t4 & (t4 >> 1) & (t4 >> 2) & (t4 >> 3) & 0x1111_1111) == 0` verifies
 ///   ALL 8 nibbles of ALL 4 sequences have `ll < 15 && ml < 19` at once!
 /// - Zero-branch NEON `vld1q_u8`/`vst1q_u8` 16B copies, zero post-threshold offset checks!
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn execute_hyper_spl<const OFF8: bool>(
     dst_ptr: *mut u8,
@@ -1960,7 +1961,7 @@ impl FastAlignedDecodeScratch {
 /// 2x-unrolled pure-near `u16` execution loop operating directly on little-endian `off16_bytes`:
 /// - Works zero-copy directly on wire bytes for `flag 0x04` OR NEON-zipped bytes for `flag 0x01`!
 /// - `Result<(), &'static str>` (zero `String` drop glue in hot loop!) + NEON `copy16_fast` + `copy_match_overlap_cold`.
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn execute_lz_u16_bytes(
     dst_ptr: *mut u8,
@@ -2210,7 +2211,7 @@ fn execute_lz_u16_bytes(
 
 /// Tight raw-pointer `u32` execution loop (for chunks with `rep`/`far`), const-generic on `HOISTED_OFF_OK`.
 /// Uses `Result<(), &'static str>` + NEON `copy16_fast` + `copy_match_overlap_cold`.
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
     dst_ptr: *mut u8,
@@ -2262,14 +2263,12 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
                     lit_p = lit_p.add(ll0);
                     dst_p = dst_p.add(ll0);
                     let mlen0 = 4 + ml0;
-                    if off0 >= 16 {
+                    if off0 >= 32 {
                         let msrc = dst_p.sub(off0);
                         copy16_fast(dst_p, msrc);
-                        if mlen0 > 16 {
-                            copy16_fast(dst_p.add(16), msrc.add(16));
-                        }
+                        copy16_fast(dst_p.add(16), msrc.add(16));
                     } else {
-                        copy_match_overlap_cold(dst_p, off0, mlen0, 64);
+                        copy_match_overlap_fast(dst_p, off0, mlen0);
                     }
                     dst_p = dst_p.add(mlen0);
 
@@ -2277,14 +2276,12 @@ fn execute_lz_u32<const HOISTED_OFF_OK: bool>(
                     lit_p = lit_p.add(ll1);
                     dst_p = dst_p.add(ll1);
                     let mlen1 = 4 + ml1;
-                    if off1 >= 16 {
+                    if off1 >= 32 {
                         let msrc = dst_p.sub(off1);
                         copy16_fast(dst_p, msrc);
-                        if mlen1 > 16 {
-                            copy16_fast(dst_p.add(16), msrc.add(16));
-                        }
+                        copy16_fast(dst_p.add(16), msrc.add(16));
                     } else {
-                        copy_match_overlap_cold(dst_p, off1, mlen1, 64);
+                        copy_match_overlap_fast(dst_p, off1, mlen1);
                     }
                     dst_p = dst_p.add(mlen1);
 
