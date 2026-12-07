@@ -40,6 +40,9 @@ jobs:
       - name: Test (release)
         run: cargo test --release
 
+      - name: Benchmark smoke test
+        run: cargo run --release -p lz-bench --bin identity_baseline -- --size 4096 --iters 1
+
       - name: Rustdoc
         env:
           RUSTDOCFLAGS: "-D warnings"

@@ -32,6 +32,7 @@ const IDENTITY_MAGIC: [u8; 4] = *b"LZ00";
 const HEADER_LEN: usize = 12;
 
 /// Compression level / speed-vs-ratio tier.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Level {
     /// Fastest decode / encode tier.
@@ -47,25 +48,29 @@ pub enum Level {
 
 /// Reusable encoder workspace.
 #[derive(Clone, Debug, Default)]
-pub struct Encoder;
+pub struct Encoder {
+    _priv: (),
+}
 
 impl Encoder {
     /// Creates a new reusable [`Encoder`].
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self { _priv: () }
     }
 }
 
 /// Reusable decoder workspace.
 #[derive(Clone, Debug, Default)]
-pub struct Decoder;
+pub struct Decoder {
+    _priv: (),
+}
 
 impl Decoder {
     /// Creates a new reusable [`Decoder`].
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self { _priv: () }
     }
 }
 
@@ -80,6 +85,8 @@ pub fn compress(src: &[u8], level: Level) -> Result<Vec<u8>> {
 }
 
 /// Compresses `src` into `out` using a reusable [`Encoder`].
+///
+/// Leaves `out` unchanged if memory reservation fails.
 pub fn compress_with(
     src: &[u8],
     _level: Level,
@@ -89,28 +96,26 @@ pub fn compress_with(
     let total = HEADER_LEN
         .checked_add(src.len())
         .ok_or_else(|| lz_err!("compressed frame length overflow"))?;
+    if total > out.capacity() {
+        out.try_reserve(total - out.len())
+            .map_err(|_| lz_err!("failed to allocate compressed output buffer"))?;
+    }
     out.clear();
-    out.try_reserve(total)
-        .map_err(|_| lz_err!("failed to allocate compressed output buffer"))?;
     out.extend_from_slice(&IDENTITY_MAGIC);
     out.extend_from_slice(&(src.len() as u64).to_le_bytes());
     out.extend_from_slice(src);
     Ok(())
 }
 
-/// Inspects the uncompressed byte length recorded in a compressed frame header.
+/// Inspects and validates the uncompressed byte length recorded in a compressed frame.
 pub fn decompressed_len(wire: &[u8]) -> Result<usize> {
     lz_ensure!(wire.len() >= HEADER_LEN, "truncated LZ frame header");
     lz_ensure!(wire[..4] == IDENTITY_MAGIC, "invalid LZ frame magic");
     let raw_len = u64::from_le_bytes([
         wire[4], wire[5], wire[6], wire[7], wire[8], wire[9], wire[10], wire[11],
     ]);
-    usize::try_from(raw_len).map_err(|_| lz_err!("decompressed length exceeds usize"))
-}
-
-/// Decompresses `wire` into a newly allocated `Vec<u8>`.
-pub fn decompress(wire: &[u8]) -> Result<Vec<u8>> {
-    let raw_len = decompressed_len(wire)?;
+    let raw_len =
+        usize::try_from(raw_len).map_err(|_| lz_err!("decompressed length exceeds usize"))?;
     let expected_wire = HEADER_LEN
         .checked_add(raw_len)
         .ok_or_else(|| lz_err!("frame length overflow"))?;
@@ -120,6 +125,12 @@ pub fn decompress(wire: &[u8]) -> Result<Vec<u8>> {
         "frame length mismatch: expected {expected_wire}, got {}",
         wire.len()
     );
+    Ok(raw_len)
+}
+
+/// Decompresses `wire` into a newly allocated `Vec<u8>`.
+pub fn decompress(wire: &[u8]) -> Result<Vec<u8>> {
+    let raw_len = decompressed_len(wire)?;
     let mut dec = Decoder::new();
     let mut out = Vec::new();
     out.try_reserve_exact(raw_len)
@@ -133,15 +144,6 @@ pub fn decompress(wire: &[u8]) -> Result<Vec<u8>> {
 /// Decompresses `wire` into `dst` using a reusable [`Decoder`], returning the bytes written.
 pub fn decompress_into(wire: &[u8], _dec: &mut Decoder, dst: &mut [u8]) -> Result<usize> {
     let raw_len = decompressed_len(wire)?;
-    let expected_wire = HEADER_LEN
-        .checked_add(raw_len)
-        .ok_or_else(|| lz_err!("frame length overflow"))?;
-    lz_ensure_eq!(
-        wire.len(),
-        expected_wire,
-        "frame length mismatch: expected {expected_wire}, got {}",
-        wire.len()
-    );
     lz_ensure!(
         dst.len() >= raw_len,
         "destination buffer too small: need {raw_len}, got {}",
@@ -154,6 +156,19 @@ pub fn decompress_into(wire: &[u8], _dec: &mut Decoder, dst: &mut [u8]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_literal_wire_fixture() {
+        let expected_wire: &[u8] = &[
+            b'L', b'Z', b'0', b'0', // magic
+            5, 0, 0, 0, 0, 0, 0, 0, // 8-byte little-endian raw length = 5
+            b'h', b'e', b'l', b'l', b'o',
+        ];
+        let encoded = compress(b"hello", Level::Balanced).expect("compress fixture");
+        assert_eq!(encoded.as_slice(), expected_wire);
+        assert_eq!(decompressed_len(expected_wire).expect("len"), 5);
+        assert_eq!(decompress(expected_wire).expect("decompress"), b"hello");
+    }
 
     #[test]
     fn identity_roundtrip_all_levels_and_sizes() {
@@ -189,14 +204,17 @@ mod tests {
         let wire = compress(b"abcdef", Level::default()).expect("compress");
         assert!(decompress(&[]).is_err());
         assert!(decompress(b"BAD!00000000").is_err());
+        assert!(decompressed_len(&wire[..wire.len() - 1]).is_err());
         assert!(decompress(&wire[..wire.len() - 1]).is_err());
 
         let mut extra = wire.clone();
         extra.push(0);
+        assert!(decompressed_len(&extra).is_err());
         assert!(decompress(&extra).is_err());
 
         let mut oom_bomb = Vec::from(IDENTITY_MAGIC);
         oom_bomb.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(decompressed_len(&oom_bomb).is_err());
         assert!(decompress(&oom_bomb).is_err());
 
         let mut dec = Decoder::new();

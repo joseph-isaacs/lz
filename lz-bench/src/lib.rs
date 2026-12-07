@@ -26,6 +26,11 @@ pub struct BenchConfig {
     pub synthetic_size: usize,
 }
 
+/// Maximum built-in synthetic corpus size (64 MiB).
+pub const MAX_SYNTHETIC_SIZE: usize = 64 * 1024 * 1024;
+/// Maximum timed sample count per benchmark measurement.
+pub const MAX_ITERS: usize = 1_000;
+
 impl Default for BenchConfig {
     fn default() -> Self {
         Self {
@@ -33,7 +38,7 @@ impl Default for BenchConfig {
             iters: std::env::var("LZ_BENCH_ITERS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .filter(|&n| n > 0)
+                .filter(|&n| (1..=MAX_ITERS).contains(&n))
                 .unwrap_or(5),
             synthetic_size: 256 * 1024,
         }
@@ -54,7 +59,7 @@ pub fn parse_bench_args() -> BenchConfig {
             }
             "--iters" if i + 1 < args.len() => {
                 if let Ok(n) = args[i + 1].parse::<usize>()
-                    && n > 0
+                    && (1..=MAX_ITERS).contains(&n)
                 {
                     cfg.iters = n;
                 }
@@ -62,7 +67,7 @@ pub fn parse_bench_args() -> BenchConfig {
             }
             "--size" if i + 1 < args.len() => {
                 if let Ok(n) = args[i + 1].parse::<usize>()
-                    && n >= 4096
+                    && (4096..=MAX_SYNTHETIC_SIZE).contains(&n)
                 {
                     cfg.synthetic_size = n;
                 }
@@ -74,6 +79,49 @@ pub fn parse_bench_args() -> BenchConfig {
         }
     }
     cfg
+}
+
+/// Streams each dataset one at a time (avoiding loading an entire `--dir` corpus into RAM at once).
+pub fn for_each_dataset<F: FnMut(&Dataset)>(cfg: &BenchConfig, mut f: F) {
+    if let Some(dir) = &cfg.dir {
+        let mut paths = list_dir_files(dir);
+        if !paths.is_empty() {
+            paths.sort();
+            let mut ran = false;
+            for path in paths {
+                if let Ok(data) = fs::read(&path)
+                    && !data.is_empty()
+                {
+                    let name = path
+                        .file_name()
+                        .map_or_else(|| "file".to_owned(), |s| s.to_string_lossy().into_owned());
+                    f(&Dataset { name, data });
+                    ran = true;
+                }
+            }
+            if ran {
+                return;
+            }
+        }
+        eprintln!(
+            "warning: no readable files found in {}, falling back to built-in corpora",
+            dir.display()
+        );
+    }
+    for ds in builtin_datasets(cfg.synthetic_size) {
+        f(&ds);
+    }
+}
+
+fn list_dir_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect()
 }
 
 /// Loads real files from `cfg.dir` if provided, otherwise generates the 6 built-in deterministic
@@ -327,7 +375,7 @@ pub fn bench_median<F: FnMut()>(warmup: usize, iters: usize, mut f: F) -> Durati
         batch *= 2;
     }
 
-    let count = iters.max(1);
+    let count = iters.clamp(1, MAX_ITERS);
     let mut samples = Vec::with_capacity(count);
     for _ in 0..count {
         let start = Instant::now();
