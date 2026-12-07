@@ -1838,12 +1838,9 @@ pub fn decompress_bytes_into(
         let mut out_pos = 0usize;
         for b_idx in 0..num_blocks {
             let t = 20 + b_idx * 4;
-            let b_len = u32::from_le_bytes([
-                payload[t],
-                payload[t + 1],
-                payload[t + 2],
-                payload[t + 3],
-            ]) as usize;
+            let b_len =
+                u32::from_le_bytes([payload[t], payload[t + 1], payload[t + 2], payload[t + 3]])
+                    as usize;
             lz_ensure!(
                 w_cursor + b_len <= payload.len(),
                 "Truncated PVLZ block {b_idx}"
