@@ -2882,7 +2882,7 @@ unsafe fn exec_pvlz_v7_fast<const LITSUB: bool, const CHECK_OFF: bool>(
     let tok_tab = PVLZ_TOK_TAB.as_ptr();
     let off_tab = PVLZ_OFF_TAB.as_ptr();
     unsafe {
-        while tok_p < tok_end && bit_pos <= max_bits {
+        while tok_p < tok_end && bit_pos <= max_bits && lit_p <= safe_lit_p && out_p <= safe_out_p {
             let tok = *tok_p;
             let td = *tok_tab.add(usize::from(tok));
             if (td as i64) < 0 {
@@ -2896,14 +2896,9 @@ unsafe fn exec_pvlz_v7_fast<const LITSUB: bool, const CHECK_OFF: bool>(
             let lit_len = ((td & 0xFF) as usize) + ((word as usize) & ll_mask);
             let match_len = (((td >> 8) & 0xFF) as usize) + (((word >> ll_nb) as usize) & ml_mask);
 
-            let rem_lit = (safe_lit_p as usize).saturating_sub(lit_p as usize);
-            let rem_out = (safe_out_p as usize).saturating_sub(out_p as usize);
-            let Some(seq_out) = lit_len.checked_add(match_len) else {
-                break;
-            };
-            if lit_len > rem_lit || seq_out > rem_out {
-                break;
-            }
+            // `td >= 0` guarantees `lit_len <= 261` and `match_len <= 265` (`seq_out <= 526`),
+            // and `lit_p <= safe_lit_p` / `out_p <= safe_out_p` pre-reserve `262` / `528` bytes
+            // ahead of the wildcopy slack boundary.
             let next_lit_p = lit_p.add(lit_len);
             let match_out_p = out_p.add(lit_len);
             let next_out_p = match_out_p.add(match_len);
@@ -2942,7 +2937,6 @@ unsafe fn exec_pvlz_v7_fast<const LITSUB: bool, const CHECK_OFF: bool>(
             }
 
             let sp = match_out_p.sub(off);
-            prefetch_l1(sp);
 
             if LITSUB {
                 if lit_len > 0 {
@@ -3063,6 +3057,8 @@ fn exec_pvlz_v7_block_inner<const LITSUB: bool>(
 
     let safe_out_end = out_block_end.min(out.len().saturating_sub(64));
     let safe_lit_end = lit_total.min(full_lits_padded.len().saturating_sub(48));
+    let fast_out_end = safe_out_end.saturating_sub(528);
+    let fast_lit_end = safe_lit_end.saturating_sub(262);
 
     let tok_ptr = toks.as_ptr();
     let of_ptr = of_codes.as_ptr();
@@ -3070,7 +3066,7 @@ fn exec_pvlz_v7_block_inner<const LITSUB: bool>(
     let bits_ptr = bwire_from_rb.as_ptr();
 
     while i < sc && lit_rel <= safe_lit_end && out_pos <= safe_out_end && bit_pos <= max_bits {
-        if out_pos > out_start {
+        if out_pos > out_start && lit_rel <= fast_lit_end && out_pos <= fast_out_end {
             // Re-derive `out_base_ptr` after any scalar `&mut [u8]` helper calls to preserve
             // Stacked Borrows provenance.
             let out_base_ptr = out.as_mut_ptr();
@@ -3078,7 +3074,7 @@ fn exec_pvlz_v7_block_inner<const LITSUB: bool>(
                 if need_off_check {
                     exec_pvlz_v7_fast::<LITSUB, true>(
                         lit_base_ptr.add(lit_rel),
-                        lit_base_ptr.add(safe_lit_end),
+                        lit_base_ptr.add(fast_lit_end),
                         tok_ptr.add(i),
                         tok_ptr.add(sc),
                         of_ptr.add(i),
@@ -3087,13 +3083,13 @@ fn exec_pvlz_v7_block_inner<const LITSUB: bool>(
                         max_bits,
                         out_base_ptr,
                         out_base_ptr.add(out_pos),
-                        out_base_ptr.add(safe_out_end),
+                        out_base_ptr.add(fast_out_end),
                         rep,
                     )
                 } else {
                     exec_pvlz_v7_fast::<LITSUB, false>(
                         lit_base_ptr.add(lit_rel),
-                        lit_base_ptr.add(safe_lit_end),
+                        lit_base_ptr.add(fast_lit_end),
                         tok_ptr.add(i),
                         tok_ptr.add(sc),
                         of_ptr.add(i),
@@ -3102,7 +3098,7 @@ fn exec_pvlz_v7_block_inner<const LITSUB: bool>(
                         max_bits,
                         out_base_ptr,
                         out_base_ptr.add(out_pos),
-                        out_base_ptr.add(safe_out_end),
+                        out_base_ptr.add(fast_out_end),
                         rep,
                     )
                 }

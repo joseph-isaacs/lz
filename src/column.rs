@@ -296,7 +296,8 @@ impl LzPivcoOptions {
             ByteOptions::pha()
         } else {
             ByteOptions::ph()
-        };
+        }
+        .with_sampled_histograms(!self.optimal_parsing);
         if self.pivco_block_size == 0 {
             base
         } else {
@@ -305,21 +306,27 @@ impl LzPivcoOptions {
     }
 
     fn seq_byte_opts(self) -> ByteOptions {
+        let sampled = !self.optimal_parsing;
         if self.group_rows <= 1 {
             // `PerRow` sequence streams (`seq_of`, `tok`): raw 512B `PH` blocks (`64B` = 1 cache
             // line per bitmap, zero rANS bitmap decode on point lookups, <0.2% size delta!).
-            return ByteOptions::ph().with_block_size(512);
+            return ByteOptions::ph()
+                .with_block_size(512)
+                .with_sampled_histograms(sampled);
         }
         if self.group_rows <= 128 {
             // Bounded random-access groups (`G16`, `G64`): raw 1 KiB `PH` sequence blocks
             // eliminate 32-lane rANS bitmap decode on random point lookups (<0.25% size delta!).
-            return ByteOptions::ph().with_block_size(1_024);
+            return ByteOptions::ph()
+                .with_block_size(1_024)
+                .with_sampled_histograms(sampled);
         }
         let base = if self.pha_enabled {
             ByteOptions::pha()
         } else {
             ByteOptions::ph()
-        };
+        }
+        .with_sampled_histograms(sampled);
         if self.pivco_block_size == 0 {
             base
         } else {

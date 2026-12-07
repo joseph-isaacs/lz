@@ -29,6 +29,9 @@ pivco = { version = "0.1.0-unstable.2", features = ["std"] }
 [dev-dependencies]
 hegeltest = "0.54.3"
 
+[profile.release]
+lto = "thin"
+
 [lints.rust]
 warnings = "deny"
 unsafe_op_in_unsafe_fn = "deny"
