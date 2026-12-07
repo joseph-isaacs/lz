@@ -75,7 +75,6 @@ use crate::simd::copy_window_match;
 use crate::simd::copy16_neon;
 use crate::simd::copy32_neon;
 use crate::simd::max_u8_slice;
-use crate::simd::prefetch_l1;
 use crate::simd::read_u64_le_ptr;
 use crate::simd::wildcopy_step16;
 use crate::simd::wildcopy_step32_cold;
@@ -2193,15 +2192,16 @@ unsafe fn unpack_pvlz_col_batch16(
     lls: &mut [u32; 16],
     mls: &mut [u32; 16],
     offs: &mut [u32; 16],
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, bool)> {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     unsafe {
         use core::arch::aarch64::{
             vaddlvq_u8, vaddq_u8, vaddq_u32, vaddv_u8, vandq_u8, vbslq_u8, vceqq_u8, vcgeq_u8,
             vdupq_n_u8, vdupq_n_u32, vextq_u8, vget_high_u8, vget_high_u16, vget_low_u8,
-            vget_low_u16, vld1q_u8, vld1q_u8_x2, vmaxvq_u8, vminvq_u8, vmovl_u8, vmovl_u16,
-            vqtbl2q_u8, vreinterpretq_u16_u8, vreinterpretq_u32_u16, vshrq_n_u8, vst1q_u8,
-            vst1q_u32, vsubq_u8, vzip1q_u8, vzip1q_u16, vzip2q_u8, vzip2q_u16,
+            vget_low_u16, vld1q_u8, vld1q_u8_x2, vmaxvq_u8, vminq_u32, vminvq_u8, vminvq_u32,
+            vmovl_u8, vmovl_u16, vqtbl2q_u8, vreinterpretq_u16_u8, vreinterpretq_u32_u16,
+            vshrq_n_u8, vst1q_u8, vst1q_u32, vsubq_u8, vzip1q_u8, vzip1q_u16, vzip2q_u8,
+            vzip2q_u16,
         };
         const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
@@ -2227,7 +2227,9 @@ unsafe fn unpack_pvlz_col_batch16(
         vst1q_u32(mls.as_mut_ptr().add(8), vmovl_u16(vget_low_u16(ml_hi16)));
         vst1q_u32(mls.as_mut_ptr().add(12), vmovl_u16(vget_high_u16(ml_hi16)));
 
+        let mut all_simple = true;
         if vmaxvq_u8(ll4) == 15 {
+            all_simple = false;
             let w = vld1q_u8(BIT_WEIGHTS.as_ptr());
             let eq = vandq_u8(vceqq_u8(ll4, vdupq_n_u8(15)), w);
             let mut mask =
@@ -2242,6 +2244,7 @@ unsafe fn unpack_pvlz_col_batch16(
             }
         }
         if vmaxvq_u8(ml4) == 15 {
+            all_simple = false;
             let w = vld1q_u8(BIT_WEIGHTS.as_ptr());
             let eq = vandq_u8(vceqq_u8(ml4, vdupq_n_u8(15)), w);
             let mut mask =
@@ -2288,33 +2291,27 @@ unsafe fn unpack_pvlz_col_batch16(
         let w23_hi = vreinterpretq_u16_u8(vzip2q_u8(b2, zero));
         let one32 = vdupq_n_u32(1);
 
-        vst1q_u32(
-            offs.as_mut_ptr(),
-            vaddq_u32(vreinterpretq_u32_u16(vzip1q_u16(w01_lo, w23_lo)), one32),
-        );
-        vst1q_u32(
-            offs.as_mut_ptr().add(4),
-            vaddq_u32(vreinterpretq_u32_u16(vzip2q_u16(w01_lo, w23_lo)), one32),
-        );
-        vst1q_u32(
-            offs.as_mut_ptr().add(8),
-            vaddq_u32(vreinterpretq_u32_u16(vzip1q_u16(w01_hi, w23_hi)), one32),
-        );
-        vst1q_u32(
-            offs.as_mut_ptr().add(12),
-            vaddq_u32(vreinterpretq_u32_u16(vzip2q_u16(w01_hi, w23_hi)), one32),
-        );
+        let o0 = vaddq_u32(vreinterpretq_u32_u16(vzip1q_u16(w01_lo, w23_lo)), one32);
+        let o1 = vaddq_u32(vreinterpretq_u32_u16(vzip2q_u16(w01_lo, w23_lo)), one32);
+        let o2 = vaddq_u32(vreinterpretq_u32_u16(vzip1q_u16(w01_hi, w23_hi)), one32);
+        let o3 = vaddq_u32(vreinterpretq_u32_u16(vzip2q_u16(w01_hi, w23_hi)), one32);
+        vst1q_u32(offs.as_mut_ptr(), o0);
+        vst1q_u32(offs.as_mut_ptr().add(4), o1);
+        vst1q_u32(offs.as_mut_ptr().add(8), o2);
+        vst1q_u32(offs.as_mut_ptr().add(12), o3);
 
-        if vminvq_u8(hi) >= 3 {
+        let min_off = if vminvq_u8(hi) >= 3 {
             *r2 = offs[13];
             *r1 = offs[14];
             *r0 = offs[15];
+            vminvq_u32(vminq_u32(vminq_u32(o0, o1), vminq_u32(o2, o3)))
         } else {
             let mut tr0 = *r0;
             let mut tr1 = *r1;
             let mut tr2 = *r2;
             let mut hi_arr = [0u8; 16];
             vst1q_u8(hi_arr.as_mut_ptr(), hi);
+            let mut mo = u32::MAX;
             for i in 0..16 {
                 let h = *hi_arr.get_unchecked(i);
                 let o_raw = *offs.get_unchecked(i);
@@ -2324,13 +2321,15 @@ unsafe fn unpack_pvlz_col_batch16(
                 tr2 = core::hint::select_unpredictable(h >= 2, tr1, tr2);
                 tr1 = core::hint::select_unpredictable(h >= 1, tr0, tr1);
                 tr0 = o;
+                mo = mo.min(o);
                 *offs.get_unchecked_mut(i) = o;
             }
             *r0 = tr0;
             *r1 = tr1;
             *r2 = tr2;
-        }
-        Some((batch_lit, batch_out))
+            mo
+        };
+        Some((batch_lit, batch_out, all_simple && min_off >= 32))
     }
 
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
@@ -2389,7 +2388,7 @@ unsafe fn unpack_pvlz_col_batch16(
         *r0 = tr0;
         *r1 = tr1;
         *r2 = tr2;
-        Some((batch_lit, batch_out))
+        Some((batch_lit, batch_out, false))
     }
 }
 
@@ -2459,7 +2458,7 @@ pub(crate) fn exec_pvlz_col_block<const CHECK_OFF: bool>(
             let saved_ell = ell_p;
             let saved_eml = eml_p;
             let saved_reps = (r0, r1, r2);
-            let Some((batch_lit, batch_out)) = unpack_pvlz_col_batch16(
+            let Some((batch_lit, batch_out, all_simple)) = unpack_pvlz_col_batch16(
                 tok_base.add(seq_idx),
                 of_hi_base.add(seq_idx),
                 &mut oe_p,
@@ -2491,41 +2490,54 @@ pub(crate) fn exec_pvlz_col_block<const CHECK_OFF: bool>(
                 break;
             }
 
-            for i in 0..16usize {
-                let ll = *lls.get_unchecked(i) as usize;
-                let ml = *mls.get_unchecked(i) as usize;
-                let off = *offs.get_unchecked(i) as usize;
-                let match_out_p = out_p.add(ll);
-                let next_out_p = match_out_p.add(ml);
-                if CHECK_OFF {
-                    let cur_out_pos = match_out_p.offset_from(out_base) as usize;
-                    lz_ensure!(off > 0 && off <= cur_out_pos, "Invalid PVLZ-Col offset");
+            if all_simple && !CHECK_OFF {
+                // Zero-branch fast path: all 16 sequences have `ll <= 14`, `ml <= 18`, `off >= 32`.
+                for i in 0..16usize {
+                    let ll = *lls.get_unchecked(i) as usize;
+                    let ml = *mls.get_unchecked(i) as usize;
+                    let off = *offs.get_unchecked(i) as usize;
+                    copy16_neon(out_p, lit_p);
+                    let match_out_p = out_p.add(ll);
+                    copy32_neon(match_out_p, match_out_p.sub(off));
+                    lit_p = lit_p.add(ll);
+                    out_p = match_out_p.add(ml);
                 }
-                let sp = match_out_p.sub(off);
-
-                prefetch_l1(sp);
-                copy16_neon(out_p, lit_p);
-                if ll > 16 {
-                    wildcopy_step32_cold(out_p.add(16), lit_p.add(16), ll - 16);
-                }
-                lit_p = lit_p.add(ll);
-
-                if off >= 32 {
-                    copy32_neon(match_out_p, sp);
-                    if ml > 32 {
-                        wildcopy_step32_cold(match_out_p.add(32), sp.add(32), ml - 32);
+            } else {
+                for i in 0..16usize {
+                    let ll = *lls.get_unchecked(i) as usize;
+                    let ml = *mls.get_unchecked(i) as usize;
+                    let off = *offs.get_unchecked(i) as usize;
+                    let match_out_p = out_p.add(ll);
+                    let next_out_p = match_out_p.add(ml);
+                    if CHECK_OFF {
+                        let cur_out_pos = match_out_p.offset_from(out_base) as usize;
+                        lz_ensure!(off > 0 && off <= cur_out_pos, "Invalid PVLZ-Col offset");
                     }
-                } else if off >= 16 {
-                    copy16_neon(match_out_p, sp);
-                    if ml > 16 {
-                        wildcopy_step16(match_out_p.add(16), sp.add(16), ml - 16);
+                    let sp = match_out_p.sub(off);
+
+                    copy16_neon(out_p, lit_p);
+                    if ll > 16 {
+                        wildcopy_step32_cold(out_p.add(16), lit_p.add(16), ll - 16);
                     }
-                } else if off >= ml {
-                    copy16_neon(match_out_p, sp);
-                } else {
-                    copy_pak_overlap_cold(match_out_p, off, ml);
+                    lit_p = lit_p.add(ll);
+
+                    if off >= 32 {
+                        copy32_neon(match_out_p, sp);
+                        if ml > 32 {
+                            wildcopy_step32_cold(match_out_p.add(32), sp.add(32), ml - 32);
+                        }
+                    } else if off >= 16 {
+                        copy16_neon(match_out_p, sp);
+                        if ml > 16 {
+                            wildcopy_step16(match_out_p.add(16), sp.add(16), ml - 16);
+                        }
+                    } else if off >= ml {
+                        copy16_neon(match_out_p, sp);
+                    } else {
+                        copy_pak_overlap_cold(match_out_p, off, ml);
+                    }
+                    out_p = next_out_p;
                 }
-                out_p = next_out_p;
             }
             seq_idx += 16;
         }

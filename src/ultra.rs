@@ -2984,23 +2984,45 @@ pub(crate) fn decode_pvlz_ultra_block(
         lit_sum += lit_lens[k];
     }
 
-    // Batch-decode all new offsets into L1-resident `off_vals_buf` and track `max_off`.
+    // Pre-validate all offset codes in one NEON pass and derive an upper bound on `max_off`.
+    let max_oc = crate::simd::max_u8_slice(&state.off_code_buf[..off_code_len]);
+    pivco_ensure!(
+        usize::from(max_oc) < MAX_OFF_CODES,
+        "PVLZ-Ultra invalid offset code"
+    );
+    let max_oe = OFF_TAB[usize::from(max_oc)];
+    let max_off =
+        ((max_oe & 0x0FFF_FFFF) as usize + (((max_oe >> 28) & 0x0FFF_FFFF) as usize)).max(8);
+
+    // Batch-decode all new offsets into L1-resident `off_vals_buf` (branchless 4x unrolled).
     if state.off_vals_buf.len() < off_code_len + 16 {
         state.off_vals_buf.resize(off_code_len + 16, 1);
     }
     state.off_vals_buf[off_code_len..off_code_len + 16].fill(1);
-    let mut max_off = 8usize;
     {
         let oc_ptr = state.off_code_buf.as_ptr();
         let ov_ptr = state.off_vals_buf.as_mut_ptr();
         let rb_bit_limit = rb_len * 8;
         let mut bit_pos = 0usize;
-        for i in 0..off_code_len {
+        let mut i = 0usize;
+        while i + 4 <= off_code_len {
+            // 4 offsets consume at most 4 * 27 = 108 bits (< 16-byte zero padding).
+            pivco_ensure!(bit_pos <= rb_bit_limit, "PVLZ-Ultra raw_bits underflow");
+            for k in 0..4usize {
+                let oc = unsafe { *oc_ptr.add(i + k) };
+                let oe = unsafe { *OFF_TAB.get_unchecked(usize::from(oc)) };
+                let base = (oe & 0x0FFF_FFFF) as usize;
+                let mask = ((oe >> 28) & 0x0FFF_FFFF) as usize;
+                let nb = (oe >> 56) as usize;
+                let word = unsafe { read_u64_le(rb_ptr.add(bit_pos >> 3)) };
+                let ex = ((word >> (bit_pos & 7)) as usize) & mask;
+                bit_pos += nb;
+                unsafe { *ov_ptr.add(i + k) = (base + ex) as u32 };
+            }
+            i += 4;
+        }
+        while i < off_code_len {
             let oc = unsafe { *oc_ptr.add(i) };
-            pivco_ensure!(
-                usize::from(oc) < MAX_OFF_CODES,
-                "PVLZ-Ultra invalid offset code"
-            );
             let oe = unsafe { *OFF_TAB.get_unchecked(usize::from(oc)) };
             let base = (oe & 0x0FFF_FFFF) as usize;
             let mask = ((oe >> 28) & 0x0FFF_FFFF) as usize;
@@ -3012,12 +3034,10 @@ pub(crate) fn decode_pvlz_ultra_block(
             let word = unsafe { read_u64_le(rb_ptr.add(bit_pos >> 3)) };
             let ex = ((word >> (bit_pos & 7)) as usize) & mask;
             bit_pos += nb;
-            let off_val = base + ex;
-            if off_val > max_off {
-                max_off = off_val;
-            }
-            unsafe { *ov_ptr.add(i) = off_val as u32 };
+            unsafe { *ov_ptr.add(i) = (base + ex) as u32 };
+            i += 1;
         }
+        pivco_ensure!(bit_pos <= rb_bit_limit, "PVLZ-Ultra raw_bits underflow");
     }
 
     let out_ptr = out.as_mut_ptr();
