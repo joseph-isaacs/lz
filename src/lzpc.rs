@@ -1454,9 +1454,12 @@ unsafe fn wildcopy_32_neon_tail(mut dst: *mut u8, mut src: *const u8, rem: usize
 /// - Packs all 8 `(ll8, ml8)` bytes of 4 sequences into ONE `u64` and checks `!= 0xFF` in 4 ops!
 /// - Uses NEON `copy16_fast` for `ll <= 16` and `ml <= 32`, and `wildcopy_32_neon_tail` for `ml > 32`!
 /// - Zero `String` drop glue, zero entropy decoding, zero post-64K offset bounds checks!
+/// # Safety
+/// `dst_ptr` must be valid for writes in `out_base..out_base + blen + 32` and reads in `0..out_base`.
+/// `seqs_bytes.len()` must be `>= n_seqs * 4`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn execute_hyper_pak(
+unsafe fn execute_hyper_pak(
     dst_ptr: *mut u8,
     out_base: usize,
     blen: usize,
@@ -2890,7 +2893,7 @@ fn decompress_aligned_into(
                 let ex_len = u32::from_le_bytes(payload[in_pos + 12..in_pos + 16].try_into().unwrap()) as usize;
                 in_pos += 16;
 
-                if blen > CHUNK_SIZE || n_seqs > blen / 4 || lit_len > blen || out_base + blen > orig_len {
+                if blen == 0 || blen > CHUNK_SIZE || n_seqs > blen / 4 || lit_len > blen || out_base + blen > orig_len {
                     return Err("lzpc pak block header bounds invalid".into());
                 }
                 let seq_bytes_len = n_seqs * 4;
@@ -2908,8 +2911,10 @@ fn decompress_aligned_into(
                 let lits = &payload[in_pos..in_pos + lit_len];
                 in_pos += lit_len;
 
-                execute_hyper_pak(dst.as_mut_ptr(), out_base, blen, seqs_bytes, n_seqs, extras, lits)
-                    .map_err(String::from)?;
+                unsafe {
+                    execute_hyper_pak(dst.as_mut_ptr(), out_base, blen, seqs_bytes, n_seqs, extras, lits)
+                }
+                .map_err(String::from)?;
                 out_base += blen;
                 Ok(())
             })(),
