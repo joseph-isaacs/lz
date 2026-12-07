@@ -458,6 +458,8 @@ struct FastAlignedEncodeScratch {
     off_hi: Vec<u8>,
     off_lo: Vec<u8>,
     off16_raw: Vec<u8>, // Turbo/Hyper direct LE u16 bytes (zero off_hi PIVCO, zero vzip!)
+    hyper_seqs: Vec<u8>, // Hyper adaptive PAK LE u32 sequences: (ll8 << 24) | (ml8 << 16) | (off - 1)
+    pak_ex: Vec<u8>,     // Hyper PAK extras (only for ll >= 255 or ml >= 259)
     far_offs: Vec<u8>,
     ll_ex: Vec<u8>,
     ml_ex: Vec<u8>,
@@ -480,6 +482,8 @@ impl FastAlignedEncodeScratch {
             off_hi: Vec::with_capacity(CHUNK_SIZE / 4 + 16),
             off_lo: Vec::with_capacity(CHUNK_SIZE / 4 + 16),
             off16_raw: Vec::with_capacity(CHUNK_SIZE / 2 + 32),
+            hyper_seqs: Vec::with_capacity(CHUNK_SIZE + 64),
+            pak_ex: Vec::with_capacity(4096),
             far_offs: Vec::with_capacity(4096),
             ll_ex: Vec::with_capacity(CHUNK_SIZE / 16),
             ml_ex: Vec::with_capacity(CHUNK_SIZE / 16),
@@ -521,6 +525,8 @@ impl FastAlignedEncodeScratch {
         self.off_hi.clear();
         self.off_lo.clear();
         self.off16_raw.clear();
+        self.hyper_seqs.clear();
+        self.pak_ex.clear();
         self.far_offs.clear();
         self.ll_ex.clear();
         self.ml_ex.clear();
@@ -537,6 +543,9 @@ impl FastAlignedEncodeScratch {
         }
         if self.off16_raw.capacity() < max_seqs * 2 {
             self.off16_raw.reserve(max_seqs * 2);
+        }
+        if self.hyper_seqs.capacity() < max_seqs * 4 {
+            self.hyper_seqs.reserve(max_seqs * 4);
         }
         if self.lits.capacity() < chunk_len + 64 {
             self.lits.reserve(chunk_len + 64);
@@ -1153,12 +1162,12 @@ fn parse_chunk_hyper(
     chunk_end: usize,
     epoch: u32,
     s: &mut FastAlignedEncodeScratch,
-) -> usize {
+) -> (usize, usize) {
     let chunk_len = chunk_end - chunk_start;
     s.prepare_chunk(chunk_len);
     if chunk_len <= 24 {
         s.lits.extend_from_slice(&src[chunk_start..chunk_end]);
-        return 0;
+        return (0, 0);
     }
 
     let base = src.as_ptr();
@@ -1170,9 +1179,11 @@ fn parse_chunk_hyper(
     let tok_base = s.tokens.as_mut_ptr();
     let lit_base = s.lits.as_mut_ptr();
     let off16_base = s.off16_raw.as_mut_ptr();
+    let seq_base = s.hyper_seqs.as_mut_ptr();
     let mut n_tok = 0usize;
     let mut n_lit = 0usize;
     let mut max_off = 0usize;
+    let mut n_esc = 0usize;
 
     let mut anchor = chunk_start;
     let mut pos = chunk_start;
@@ -1292,11 +1303,28 @@ fn parse_chunk_hyper(
             push_varlen(&mut s.ll_ex, ml_m4 - 15);
             15u8
         };
+        if ll >= 15 || ml_m4 >= 15 {
+            n_esc += 1;
+        }
+        let pak_ll = if ll < 255 {
+            ll as u32
+        } else {
+            push_varlen(&mut s.pak_ex, ll - 255);
+            255u32
+        };
+        let pak_ml = if ml_m4 < 255 {
+            ml_m4 as u32
+        } else {
+            push_varlen(&mut s.pak_ex, ml_m4 - 255);
+            255u32
+        };
 
         unsafe {
             *tok_base.add(n_tok) = (ll_code << 4) | ml_code;
-            let om1 = ((offset - 1) as u16).to_le();
-            core::ptr::write_unaligned(off16_base.add(n_tok * 2).cast::<u16>(), om1);
+            let om1_u16 = (offset - 1) as u16;
+            core::ptr::write_unaligned(off16_base.add(n_tok * 2).cast::<u16>(), om1_u16.to_le());
+            let word = ((pak_ll << 24) | (pak_ml << 16) | (om1_u16 as u32)).to_le();
+            core::ptr::write_unaligned(seq_base.add(n_tok * 4).cast::<u32>(), word);
             n_tok += 1;
         }
 
@@ -1316,8 +1344,72 @@ fn parse_chunk_hyper(
         s.tokens.set_len(n_tok);
         s.lits.set_len(n_lit);
         s.off16_raw.set_len(n_tok * 2);
+        s.hyper_seqs.set_len(n_tok * 4);
     }
-    max_off
+    (max_off, n_esc)
+}
+
+fn emit_hyper_adaptive_block(
+    block: &[u8],
+    max_off: usize,
+    n_esc: usize,
+    s: &FastAlignedEncodeScratch,
+    dst: &mut Vec<u8>,
+) {
+    let n_seqs = s.tokens.len();
+    if n_seqs == 0 {
+        dst.push(0x00);
+        dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        dst.extend_from_slice(block);
+        return;
+    }
+
+    let off8 = max_off <= 256;
+    let off_bytes_len = if off8 { n_seqs } else { n_seqs * 2 };
+    let spl_total = (2 + 4 * 4) + n_seqs + off_bytes_len + s.ll_ex.len() + s.lits.len();
+    let pak_total = (1 + 4 * 4) + s.hyper_seqs.len() + s.pak_ex.len() + s.lits.len();
+
+    // Adaptive SPL vs PAK: choose PAK when > 18% of sequences escape 4-bit SPL (e.g. xml/samba/html/nci)!
+    let use_pak = !off8 && n_esc * 11 > n_seqs * 2 && pak_total < (block.len() * 15) / 16;
+    let chosen_total = if use_pak { pak_total } else { spl_total };
+
+    // Skip LZ on nearly-incompressible chunks (< 6.25% savings) -> raw memcpy (35-60 GB/s decode!)
+    if chosen_total >= (block.len() * 15) / 16 || chosen_total >= block.len() + 5 {
+        dst.push(0x00);
+        dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        dst.extend_from_slice(block);
+        return;
+    }
+
+    if use_pak {
+        dst.reserve(pak_total);
+        dst.push(0x08);
+        dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        dst.extend_from_slice(&(n_seqs as u32).to_le_bytes());
+        dst.extend_from_slice(&(s.lits.len() as u32).to_le_bytes());
+        dst.extend_from_slice(&(s.pak_ex.len() as u32).to_le_bytes());
+        dst.extend_from_slice(&s.hyper_seqs);
+        dst.extend_from_slice(&s.pak_ex);
+        dst.extend_from_slice(&s.lits);
+    } else {
+        dst.reserve(spl_total);
+        dst.push(0x06);
+        dst.push(u8::from(off8));
+        dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        dst.extend_from_slice(&(n_seqs as u32).to_le_bytes());
+        dst.extend_from_slice(&(s.lits.len() as u32).to_le_bytes());
+        dst.extend_from_slice(&(s.ll_ex.len() as u32).to_le_bytes());
+        dst.extend_from_slice(&s.tokens);
+        if off8 {
+            for i in 0..n_seqs {
+                dst.push(s.off16_raw[i * 2]);
+            }
+        } else {
+            dst.extend_from_slice(&s.off16_raw);
+        }
+        dst.extend_from_slice(&s.ll_ex);
+        dst.extend_from_slice(&s.lits);
+    }
 }
 
 fn encode_hyper_chunk_into(
@@ -1341,44 +1433,241 @@ fn encode_hyper_chunk_into(
         return;
     }
 
-    let max_off = parse_chunk_hyper(src, chunk_start, chunk_end, epoch, s);
-    let n_seqs = s.tokens.len();
-    if n_seqs == 0 {
-        dst.push(0x00);
-        dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
-        dst.extend_from_slice(block);
-        return;
-    }
+    let (max_off, n_esc) = parse_chunk_hyper(src, chunk_start, chunk_end, epoch, s);
+    emit_hyper_adaptive_block(block, max_off, n_esc, s, dst);
+}
 
-    let off8 = max_off <= 256;
-    let off_bytes_len = if off8 { n_seqs } else { n_seqs * 2 };
-    let header_len = 2 + 4 * 4;
-    let total = header_len + n_seqs + off_bytes_len + s.ll_ex.len() + s.lits.len();
-    // Skip LZ on nearly-incompressible chunks (< 4.7% savings) -> raw memcpy (35+ GB/s decode!)
-    if total >= (block.len() * 61) / 64 || total >= block.len() + 5 {
-        dst.push(0x00);
-        dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
-        dst.extend_from_slice(block);
-        return;
-    }
-
-    dst.reserve(total);
-    dst.push(0x06);
-    dst.push(u8::from(off8));
-    dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
-    dst.extend_from_slice(&(n_seqs as u32).to_le_bytes());
-    dst.extend_from_slice(&(s.lits.len() as u32).to_le_bytes());
-    dst.extend_from_slice(&(s.ll_ex.len() as u32).to_le_bytes());
-    dst.extend_from_slice(&s.tokens);
-    if off8 {
-        for i in 0..n_seqs {
-            dst.push(s.off16_raw[i * 2]);
+#[inline(always)]
+unsafe fn wildcopy_32_neon_tail(mut dst: *mut u8, mut src: *const u8, rem: usize) {
+    unsafe {
+        let end = dst.add(rem);
+        while dst < end {
+            copy16_fast(dst, src);
+            copy16_fast(dst.add(16), src.add(16));
+            src = src.add(32);
+            dst = dst.add(32);
         }
-    } else {
-        dst.extend_from_slice(&s.off16_raw);
     }
-    dst.extend_from_slice(&s.ll_ex);
-    dst.extend_from_slice(&s.lits);
+}
+
+/// ZXC PAK-class SWAR 4x-unrolled zero-copy LZ execution loop (`flag 0x08`):
+/// - Packs all 8 `(ll8, ml8)` bytes of 4 sequences into ONE `u64` and checks `!= 0xFF` in 4 ops!
+/// - Uses NEON `copy16_fast` for `ll <= 16` and `ml <= 32`, and `wildcopy_32_neon_tail` for `ml > 32`!
+/// - Zero `String` drop glue, zero entropy decoding, zero post-64K offset bounds checks!
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn execute_hyper_pak(
+    dst_ptr: *mut u8,
+    out_base: usize,
+    blen: usize,
+    seqs_bytes: &[u8],
+    n_seqs: usize,
+    extras: &[u8],
+    lits: &[u8],
+) -> Result<(), &'static str> {
+    let lits_n = lits.len();
+    let seq_ptr = seqs_bytes.as_ptr();
+    let lit_ptr = lits.as_ptr();
+
+    let mut out_pos = out_base;
+    let block_end = out_base + blen;
+    let mut lit_pos = 0usize;
+    let mut ex_i = 0usize;
+    let mut i = 0usize;
+
+    // 4 inline PAK sequences (ll <= 254, ml <= 258) consume <= 4*254 + 32 = 1048 lits (reserve 1088)
+    // and write <= 4*(254 + 258) + 64 = 2112 dst bytes (reserve 2144).
+    const DST_MARGIN_4X: usize = 2144;
+    const LIT_MARGIN_4X: usize = 1088;
+
+    macro_rules! run_pak_4x {
+        ($check_off:expr, $stop_pos:expr) => {
+            if n_seqs - i >= 4
+                && block_end - out_pos >= DST_MARGIN_4X
+                && lits_n - lit_pos >= LIT_MARGIN_4X
+            {
+                unsafe {
+                    let mut dst_p = dst_ptr.add(out_pos);
+                    let safe_dst_end = dst_ptr.add(block_end - DST_MARGIN_4X);
+                    let stop_dst = dst_ptr.add($stop_pos);
+                    let mut lit_p = lit_ptr.add(lit_pos);
+                    let safe_lit_end = lit_ptr.add(lits_n - LIT_MARGIN_4X);
+                    let mut sp = seq_ptr.add(i * 4);
+                    let sp_end_4 = seq_ptr.add((n_seqs - 4) * 4);
+
+                    macro_rules! fast_pak_seq {
+                        ($s:expr) => {{
+                            let s: u32 = $s;
+                            let ll = (s >> 24) as usize;
+                            let ml = 4 + (((s >> 16) & 0xFF) as usize);
+                            let off = 1 + (s & 0xFFFF) as usize;
+
+                            copy16_fast(dst_p, lit_p);
+                            if ll > 16 {
+                                wildcopy_16(dst_p.add(16), lit_p.add(16), ll - 16);
+                            }
+                            lit_p = lit_p.add(ll);
+                            dst_p = dst_p.add(ll);
+
+                            if $check_off {
+                                let cur_out = dst_p.offset_from(dst_ptr) as usize;
+                                if off > cur_out {
+                                    return Err("lzpc pak match offset OOB");
+                                }
+                            }
+                            if off >= 16 {
+                                let msrc = dst_p.sub(off);
+                                copy16_fast(dst_p, msrc);
+                                if ml > 16 {
+                                    copy16_fast(dst_p.add(16), msrc.add(16));
+                                    if ml > 32 {
+                                        if off >= 32 {
+                                            wildcopy_32_neon_tail(dst_p.add(32), msrc.add(32), ml - 32);
+                                        } else {
+                                            wildcopy_16(dst_p.add(32), msrc.add(32), ml - 32);
+                                        }
+                                    }
+                                }
+                            } else {
+                                copy_match_overlap_cold(dst_p, off, ml, 512);
+                            }
+                            dst_p = dst_p.add(ml);
+                        }};
+                    }
+
+                    while sp <= sp_end_4
+                        && dst_p <= safe_dst_end
+                        && lit_p <= safe_lit_end
+                        && (!$check_off || dst_p < stop_dst)
+                    {
+                        let p01 = core::ptr::read_unaligned(sp.cast::<u64>()).to_le();
+                        let p23 = core::ptr::read_unaligned(sp.add(8).cast::<u64>()).to_le();
+                        // Pack all 8 (ll8, ml8) bytes of 4 sequences into ONE u64 and check none == 0xFF!
+                        let hi01 = (p01 >> 16) & 0x0000_FFFF_0000_FFFFu64;
+                        let hi23 = (p23 >> 16) & 0x0000_FFFF_0000_FFFFu64;
+                        let packed_hm = hi01 | (hi23 << 16);
+                        let has_255 = (((packed_hm & 0x7F7F_7F7F_7F7F_7F7F)
+                            + 0x0101_0101_0101_0101)
+                            & packed_hm
+                            & 0x8080_8080_8080_8080)
+                            != 0;
+
+                        if !has_255 {
+                            fast_pak_seq!(p01 as u32);
+                            fast_pak_seq!((p01 >> 32) as u32);
+                            fast_pak_seq!(p23 as u32);
+                            fast_pak_seq!((p23 >> 32) as u32);
+                            sp = sp.add(16);
+                            continue;
+                        }
+
+                        // Rare escape (< 0.5%): process 1 sequence
+                        let s = p01 as u32;
+                        sp = sp.add(4);
+                        let ll_c = (s >> 24) as usize;
+                        let ml_c = ((s >> 16) & 0xFF) as usize;
+                        let off = 1 + (s & 0xFFFF) as usize;
+                        let cur_lit = lit_p.offset_from(lit_ptr) as usize;
+                        let cur_out = dst_p.offset_from(dst_ptr) as usize;
+                        let ll = if ll_c < 255 {
+                            ll_c
+                        } else {
+                            255 + read_varlen(extras, &mut ex_i)?
+                        };
+                        if ll > 0 {
+                            if ll > lits_n - cur_lit || ll > block_end - cur_out {
+                                return Err("lzpc pak lit OOB");
+                            }
+                            if lits_n - cur_lit >= ll + 32 && block_end - cur_out >= ll + 32 {
+                                wildcopy_16(dst_p, lit_p, ll);
+                            } else {
+                                core::ptr::copy_nonoverlapping(lit_p, dst_p, ll);
+                            }
+                            lit_p = lit_p.add(ll);
+                            dst_p = dst_p.add(ll);
+                        }
+                        let cur_out2 = dst_p.offset_from(dst_ptr) as usize;
+                        if $check_off && off > cur_out2 {
+                            return Err("lzpc pak match offset OOB");
+                        }
+                        let ml = if ml_c < 255 {
+                            4 + ml_c
+                        } else {
+                            259 + read_varlen(extras, &mut ex_i)?
+                        };
+                        let rem_dst = block_end - cur_out2;
+                        if ml > rem_dst {
+                            return Err("lzpc pak match OOB");
+                        }
+                        copy_match_overlap_cold(dst_p, off, ml, rem_dst);
+                        dst_p = dst_p.add(ml);
+                    }
+
+                    out_pos = dst_p.offset_from(dst_ptr) as usize;
+                    lit_pos = lit_p.offset_from(lit_ptr) as usize;
+                    i = (sp.offset_from(seq_ptr) as usize) >> 2;
+                }
+            }
+        };
+    }
+
+    if out_pos < 65_536 {
+        run_pak_4x!(true, 65_536usize.min(block_end));
+    }
+    if out_pos >= 65_536 {
+        run_pak_4x!(false, block_end);
+    }
+
+    // Checked 1x tail
+    while i < n_seqs {
+        let s = unsafe { core::ptr::read_unaligned(seq_ptr.add(i * 4).cast::<u32>()).to_le() };
+        let ll_c = (s >> 24) as usize;
+        let ml_c = ((s >> 16) & 0xFF) as usize;
+        let off = 1 + (s & 0xFFFF) as usize;
+
+        let ll = if ll_c < 255 {
+            ll_c
+        } else {
+            255 + read_varlen(extras, &mut ex_i)?
+        };
+        if ll > 0 {
+            if ll > lits_n - lit_pos || ll > block_end - out_pos {
+                return Err("lzpc pak tail lit OOB");
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(lit_ptr.add(lit_pos), dst_ptr.add(out_pos), ll);
+            }
+            lit_pos += ll;
+            out_pos += ll;
+        }
+        let ml = if ml_c < 255 {
+            4 + ml_c
+        } else {
+            259 + read_varlen(extras, &mut ex_i)?
+        };
+        if off > out_pos || ml > block_end - out_pos {
+            return Err("lzpc pak tail match OOB");
+        }
+        unsafe {
+            copy_match_overlap_cold(dst_ptr.add(out_pos), off, ml, block_end - out_pos);
+        }
+        out_pos += ml;
+        i += 1;
+    }
+
+    if ex_i != extras.len() {
+        return Err("lzpc pak trailing extras bytes");
+    }
+    let rem = lits_n - lit_pos;
+    if out_pos + rem != block_end {
+        return Err("lzpc pak block tail mismatch");
+    }
+    if rem > 0 {
+        unsafe {
+            core::ptr::copy_nonoverlapping(lit_ptr.add(lit_pos), dst_ptr.add(out_pos), rem);
+        }
+    }
+    Ok(())
 }
 
 #[cold]
@@ -2590,6 +2879,40 @@ fn decompress_aligned_into(
                 out_base += blen;
                 Ok(())
             })(),
+            0x08 => (|| {
+                // Hyper-PAK zero-copy packed 32-bit LZ (ZXC PAK-class SWAR 4x NEON decoder!)
+                if in_pos + 16 > payload.len() {
+                    return Err("lzpc truncated pak block header".into());
+                }
+                let blen = u32::from_le_bytes(payload[in_pos..in_pos + 4].try_into().unwrap()) as usize;
+                let n_seqs = u32::from_le_bytes(payload[in_pos + 4..in_pos + 8].try_into().unwrap()) as usize;
+                let lit_len = u32::from_le_bytes(payload[in_pos + 8..in_pos + 12].try_into().unwrap()) as usize;
+                let ex_len = u32::from_le_bytes(payload[in_pos + 12..in_pos + 16].try_into().unwrap()) as usize;
+                in_pos += 16;
+
+                if blen > CHUNK_SIZE || n_seqs > blen / 4 || lit_len > blen || out_base + blen > orig_len {
+                    return Err("lzpc pak block header bounds invalid".into());
+                }
+                let seq_bytes_len = n_seqs * 4;
+                let need = seq_bytes_len
+                    .checked_add(ex_len)
+                    .and_then(|v| v.checked_add(lit_len))
+                    .ok_or("lzpc pak header overflow")?;
+                if need > payload.len() - in_pos {
+                    return Err("lzpc pak payload OOB".into());
+                }
+                let seqs_bytes = &payload[in_pos..in_pos + seq_bytes_len];
+                in_pos += seq_bytes_len;
+                let extras = &payload[in_pos..in_pos + ex_len];
+                in_pos += ex_len;
+                let lits = &payload[in_pos..in_pos + lit_len];
+                in_pos += lit_len;
+
+                execute_hyper_pak(dst.as_mut_ptr(), out_base, blen, seqs_bytes, n_seqs, extras, lits)
+                    .map_err(String::from)?;
+                out_base += blen;
+                Ok(())
+            })(),
             _ => Err(format!("lzpc unknown block flag {flag}")),
         };
         if let Err(e) = res {
@@ -3086,12 +3409,12 @@ fn parse_chunk_hyper_plus(
     chunk_end: usize,
     epoch: u32,
     s: &mut FastAlignedEncodeScratch,
-) -> usize {
+) -> (usize, usize) {
     let chunk_len = chunk_end - chunk_start;
     s.prepare_chunk(chunk_len);
     if chunk_len <= 24 {
         s.lits.extend_from_slice(&src[chunk_start..chunk_end]);
-        return 0;
+        return (0, 0);
     }
 
     let base = src.as_ptr();
@@ -3103,9 +3426,11 @@ fn parse_chunk_hyper_plus(
     let tok_base = s.tokens.as_mut_ptr();
     let lit_base = s.lits.as_mut_ptr();
     let off16_base = s.off16_raw.as_mut_ptr();
+    let seq_base = s.hyper_seqs.as_mut_ptr();
     let mut n_tok = 0usize;
     let mut n_lit = 0usize;
     let mut max_off = 0usize;
+    let mut n_esc = 0usize;
 
     let mut anchor = chunk_start;
     let mut pos = chunk_start;
@@ -3258,11 +3583,28 @@ fn parse_chunk_hyper_plus(
             push_varlen(&mut s.ll_ex, ml_m4 - 15);
             15u8
         };
+        if ll >= 15 || ml_m4 >= 15 {
+            n_esc += 1;
+        }
+        let pak_ll = if ll < 255 {
+            ll as u32
+        } else {
+            push_varlen(&mut s.pak_ex, ll - 255);
+            255u32
+        };
+        let pak_ml = if ml_m4 < 255 {
+            ml_m4 as u32
+        } else {
+            push_varlen(&mut s.pak_ex, ml_m4 - 255);
+            255u32
+        };
 
         unsafe {
             *tok_base.add(n_tok) = (ll_code << 4) | ml_code;
-            let om1 = ((offset - 1) as u16).to_le();
-            core::ptr::write_unaligned(off16_base.add(n_tok * 2).cast::<u16>(), om1);
+            let om1_u16 = (offset - 1) as u16;
+            core::ptr::write_unaligned(off16_base.add(n_tok * 2).cast::<u16>(), om1_u16.to_le());
+            let word = ((pak_ll << 24) | (pak_ml << 16) | (om1_u16 as u32)).to_le();
+            core::ptr::write_unaligned(seq_base.add(n_tok * 4).cast::<u32>(), word);
             n_tok += 1;
         }
 
@@ -3288,8 +3630,9 @@ fn parse_chunk_hyper_plus(
         s.tokens.set_len(n_tok);
         s.lits.set_len(n_lit);
         s.off16_raw.set_len(n_tok * 2);
+        s.hyper_seqs.set_len(n_tok * 4);
     }
-    max_off
+    (max_off, n_esc)
 }
 
 fn encode_hyper_plus_chunk_into(
@@ -3313,43 +3656,8 @@ fn encode_hyper_plus_chunk_into(
         return;
     }
 
-    let max_off = parse_chunk_hyper_plus(src, chunk_start, chunk_end, epoch, s);
-    let n_seqs = s.tokens.len();
-    if n_seqs == 0 {
-        dst.push(0x00);
-        dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
-        dst.extend_from_slice(block);
-        return;
-    }
-
-    let off8 = max_off <= 256;
-    let off_bytes_len = if off8 { n_seqs } else { n_seqs * 2 };
-    let header_len = 2 + 4 * 4;
-    let total = header_len + n_seqs + off_bytes_len + s.ll_ex.len() + s.lits.len();
-    if total >= (block.len() * 61) / 64 || total >= block.len() + 5 {
-        dst.push(0x00);
-        dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
-        dst.extend_from_slice(block);
-        return;
-    }
-
-    dst.reserve(total);
-    dst.push(0x06);
-    dst.push(u8::from(off8));
-    dst.extend_from_slice(&(block.len() as u32).to_le_bytes());
-    dst.extend_from_slice(&(n_seqs as u32).to_le_bytes());
-    dst.extend_from_slice(&(s.lits.len() as u32).to_le_bytes());
-    dst.extend_from_slice(&(s.ll_ex.len() as u32).to_le_bytes());
-    dst.extend_from_slice(&s.tokens);
-    if off8 {
-        for i in 0..n_seqs {
-            dst.push(s.off16_raw[i * 2]);
-        }
-    } else {
-        dst.extend_from_slice(&s.off16_raw);
-    }
-    dst.extend_from_slice(&s.ll_ex);
-    dst.extend_from_slice(&s.lits);
+    let (max_off, n_esc) = parse_chunk_hyper_plus(src, chunk_start, chunk_end, epoch, s);
+    emit_hyper_adaptive_block(block, max_off, n_esc, s, dst);
 }
 
 struct DefaultScratch {
