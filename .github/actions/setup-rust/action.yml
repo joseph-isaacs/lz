@@ -1,0 +1,40 @@
+name: "Setup Rust"
+description: "Install the pinned Rust toolchain and configure Cargo dependency caching"
+
+inputs:
+  toolchain:
+    description: "Optional toolchain override (defaults to channel in rust-toolchain.toml)"
+    required: false
+  targets:
+    description: "Optional target triple override"
+    required: false
+  components:
+    description: "Optional comma-separated rustup components"
+    required: false
+    default: "clippy, rustfmt"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve Rust toolchain channel
+      id: rust-version
+      shell: bash
+      run: |
+        if [ -n "${{ inputs.toolchain }}" ]; then
+          echo "version=${{ inputs.toolchain }}" >> "$GITHUB_OUTPUT"
+        else
+          echo "version=$(grep -m1 '^channel' rust-toolchain.toml | awk -F'"' '{print $2}')" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+      with:
+        toolchain: ${{ steps.rust-version.outputs.version }}
+        targets: ${{ inputs.targets }}
+        components: ${{ inputs.components }}
+
+    - name: Rust dependency cache
+      uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      with:
+        save-if: ${{ github.ref_name == 'main' }}
+        shared-key: "rust-cache-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-version.outputs.version }}"
