@@ -1353,6 +1353,7 @@ fn emit_hyper_adaptive_block(
     block: &[u8],
     max_off: usize,
     n_esc: usize,
+    aggressive_pak: bool,
     s: &FastAlignedEncodeScratch,
     dst: &mut Vec<u8>,
 ) {
@@ -1369,8 +1370,13 @@ fn emit_hyper_adaptive_block(
     let spl_total = (2 + 4 * 4) + n_seqs + off_bytes_len + s.ll_ex.len() + s.lits.len();
     let pak_total = (1 + 4 * 4) + s.hyper_seqs.len() + s.pak_ex.len() + s.lits.len();
 
-    // Adaptive SPL vs PAK: choose PAK when > 18% of sequences escape 4-bit SPL (e.g. xml/samba/html/nci)!
-    let use_pak = !off8 && n_esc * 11 > n_seqs * 2 && pak_total < (block.len() * 15) / 16;
+    // Hyper uses aggressive >5% PAK (17.4 GB/s dec); HyperPlus uses >18% PAK (39.5% size, beats zxc-3!).
+    let esc_trigger = if aggressive_pak {
+        n_esc * 20 > n_seqs
+    } else {
+        n_esc * 11 > n_seqs * 2
+    };
+    let use_pak = !off8 && esc_trigger && pak_total < (block.len() * 15) / 16;
     let chosen_total = if use_pak { pak_total } else { spl_total };
 
     // Skip LZ on nearly-incompressible chunks (< 6.25% savings) -> raw memcpy (35-60 GB/s decode!)
@@ -1434,10 +1440,11 @@ fn encode_hyper_chunk_into(
     }
 
     let (max_off, n_esc) = parse_chunk_hyper(src, chunk_start, chunk_end, epoch, s);
-    emit_hyper_adaptive_block(block, max_off, n_esc, s, dst);
+    emit_hyper_adaptive_block(block, max_off, n_esc, true, s, dst);
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 unsafe fn wildcopy_32_neon_tail(mut dst: *mut u8, mut src: *const u8, rem: usize) {
     unsafe {
         let end = dst.add(rem);
@@ -1446,6 +1453,19 @@ unsafe fn wildcopy_32_neon_tail(mut dst: *mut u8, mut src: *const u8, rem: usize
             copy16_fast(dst.add(16), src.add(16));
             src = src.add(32);
             dst = dst.add(32);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn copy_match_long_neon(dst: *mut u8, off: usize, rem: usize) {
+    unsafe {
+        let msrc = dst.sub(off);
+        if off >= 32 {
+            wildcopy_32_neon_tail(dst, msrc, rem);
+        } else {
+            wildcopy_16(dst, msrc, rem);
         }
     }
 }
@@ -1507,7 +1527,10 @@ unsafe fn execute_hyper_pak(
 
                             copy16_fast(dst_p, lit_p);
                             if ll > 16 {
-                                wildcopy_16(dst_p.add(16), lit_p.add(16), ll - 16);
+                                copy16_fast(dst_p.add(16), lit_p.add(16));
+                                if ll > 32 {
+                                    wildcopy_32_neon_tail(dst_p.add(32), lit_p.add(32), ll - 32);
+                                }
                             }
                             lit_p = lit_p.add(ll);
                             dst_p = dst_p.add(ll);
@@ -1524,11 +1547,7 @@ unsafe fn execute_hyper_pak(
                                 if ml > 16 {
                                     copy16_fast(dst_p.add(16), msrc.add(16));
                                     if ml > 32 {
-                                        if off >= 32 {
-                                            wildcopy_32_neon_tail(dst_p.add(32), msrc.add(32), ml - 32);
-                                        } else {
-                                            wildcopy_16(dst_p.add(32), msrc.add(32), ml - 32);
-                                        }
+                                        copy_match_long_neon(dst_p.add(32), off, ml - 32);
                                     }
                                 }
                             } else {
@@ -3662,7 +3681,7 @@ fn encode_hyper_plus_chunk_into(
     }
 
     let (max_off, n_esc) = parse_chunk_hyper_plus(src, chunk_start, chunk_end, epoch, s);
-    emit_hyper_adaptive_block(block, max_off, n_esc, s, dst);
+    emit_hyper_adaptive_block(block, max_off, n_esc, false, s, dst);
 }
 
 struct DefaultScratch {
