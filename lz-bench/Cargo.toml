@@ -8,7 +8,7 @@ description = "4-suite benchmark harness for lz (transform vs LZ4/ZXC, pluggable
 [dependencies]
 lz = { path = ".." }
 lz4_flex = "0.13"
-pivco = { version = "0.1.0-unstable.1", features = ["std"] }
+pivco = { version = "0.1.0-unstable.2", features = ["std"] }
 zstd = "0.13"
 zxc-compress = "1.0"
 

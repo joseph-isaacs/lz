@@ -377,16 +377,7 @@ impl ByteStream {
                     5 + v.len()
                 }
             }
-            Self::Pivco(enc) => {
-                let eb_len = 18
-                    + enc.tree().to_bytes().len()
-                    + if enc.is_empty() {
-                        0
-                    } else {
-                        enc.block_offsets().len() * 4 + enc.compressed_bytes()
-                    };
-                5 + eb_len
-            }
+            Self::Pivco(enc) => 5 + enc.to_bytes().map_or(0, |b| b.len()),
         }
     }
 
@@ -2156,16 +2147,7 @@ unsafe fn copy_small_exact(dst: *mut u8, src: *const u8, len: usize) {
 
 #[inline]
 fn head_index_wire_bytes(head: Option<&EncodedBytes>) -> usize {
-    let Some(enc) = head else {
-        return 0;
-    };
-    4 + 18
-        + enc.tree().to_bytes().len()
-        + if enc.is_empty() {
-            0
-        } else {
-            enc.block_offsets().len() * 4 + enc.compressed_bytes()
-        }
+    head.map_or(0, |enc| 4 + enc.to_bytes().map_or(0, |b| b.len()))
 }
 
 #[inline]
