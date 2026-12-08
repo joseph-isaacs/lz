@@ -11,6 +11,7 @@ lz4_flex = "0.13"
 pivco = { version = "0.1.0-unstable.2", features = ["std"] }
 zstd = "0.13"
 zxc-compress = "1.0"
+zxc-compress-sys = "1.0"
 
 [lints.rust]
 warnings = "deny"

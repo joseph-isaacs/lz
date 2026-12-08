@@ -20,27 +20,34 @@ pub struct Dataset {
 pub struct BenchConfig {
     /// Optional directory containing real corpus files (e.g. Silesia / Canterbury).
     pub dir: Option<PathBuf>,
+    /// Explicit list of corpus files (`--files <p1> <p2> ...`).
+    pub files: Vec<PathBuf>,
     /// Number of timed samples per measurement (median reported).
     pub iters: usize,
     /// Target byte size per built-in synthetic dataset.
     pub synthetic_size: usize,
+    /// Deterministic seed used to randomize codec run order per dataset.
+    pub seed: u64,
 }
 
 impl Default for BenchConfig {
     fn default() -> Self {
         Self {
             dir: std::env::var_os("LZ_BENCH_DIR").map(PathBuf::from),
+            files: Vec::new(),
             iters: std::env::var("LZ_BENCH_ITERS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|&n| n > 0)
-                .unwrap_or(5),
+                .unwrap_or(9),
             synthetic_size: 256 * 1024,
+            seed: 0x5EED_C0DE_2026_1208,
         }
     }
 }
 
-/// Parses `--dir <path>`, `--iters <N>`, and `--size <bytes>` from `std::env::args()`.
+/// Parses `--dir <path>`, `--files <p1> <p2> ...`, `--iters <N>`, `--size <bytes>`, and
+/// `--seed <u64>` from `std::env::args()`.
 #[must_use]
 pub fn parse_bench_args() -> BenchConfig {
     let mut cfg = BenchConfig::default();
@@ -51,6 +58,13 @@ pub fn parse_bench_args() -> BenchConfig {
             "--dir" if i + 1 < args.len() => {
                 cfg.dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
+            }
+            "--files" => {
+                i += 1;
+                while i < args.len() && !args[i].starts_with("--") {
+                    cfg.files.push(PathBuf::from(&args[i]));
+                    i += 1;
+                }
             }
             "--iters" if i + 1 < args.len() => {
                 if let Ok(n) = args[i + 1].parse::<usize>()
@@ -68,6 +82,12 @@ pub fn parse_bench_args() -> BenchConfig {
                 }
                 i += 2;
             }
+            "--seed" if i + 1 < args.len() => {
+                if let Ok(s) = args[i + 1].parse::<u64>() {
+                    cfg.seed = s;
+                }
+                i += 2;
+            }
             _ => {
                 i += 1;
             }
@@ -76,21 +96,172 @@ pub fn parse_bench_args() -> BenchConfig {
     cfg
 }
 
-/// Loads real files from `cfg.dir` if provided, otherwise generates the 6 built-in deterministic
-/// benchmark corpora.
+/// Loads real files from `cfg.files` or `cfg.dir` if provided; otherwise generates the 6 built-in
+/// deterministic synthetic corpora (labeled clearly as synthetic).
+///
+/// Fails loudly (exits) if `--files` or `--dir` was explicitly specified but no readable files
+/// were found, preventing silent fallback to synthetic data.
 #[must_use]
 pub fn load_datasets(cfg: &BenchConfig) -> Vec<Dataset> {
+    if !cfg.files.is_empty() {
+        let mut out = Vec::with_capacity(cfg.files.len());
+        for path in &cfg.files {
+            let data = fs::read(path)
+                .unwrap_or_else(|e| panic!("failed to read corpus file {}: {e}", path.display()));
+            assert!(!data.is_empty(), "corpus file {} is empty", path.display());
+            let name = path
+                .file_name()
+                .map_or_else(|| "file".to_string(), |s| s.to_string_lossy().into_owned());
+            out.push(Dataset { name, data });
+        }
+        return out;
+    }
     if let Some(dir) = &cfg.dir {
         let loaded = load_dir_datasets(dir);
-        if !loaded.is_empty() {
-            return loaded;
-        }
-        eprintln!(
-            "warning: no readable files found in {}, falling back to built-in corpora",
+        assert!(
+            !loaded.is_empty(),
+            "no readable non-empty files found in --dir {}",
             dir.display()
         );
+        return loaded;
     }
+    eprintln!(
+        "note: no --files or --dir provided; running on built-in synthetic 256 KiB corpora (use --files / --dir for real-corpus benchmarks)"
+    );
     builtin_datasets(cfg.synthetic_size)
+}
+
+/// Computes a fast deterministic 64-bit content fingerprint for corpus manifest reporting.
+#[must_use]
+pub fn content_hash64(data: &[u8]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64 ^ (data.len() as u64);
+    for &b in data {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+/// Prints a reproducible corpus manifest (file names, exact byte sizes, 64-bit content hashes).
+pub fn print_corpus_manifest(datasets: &[Dataset]) {
+    let total: usize = datasets.iter().map(|d| d.data.len()).sum();
+    println!(
+        "Corpora ({} files, {:.2} MB total, arch={}, lto=thin):",
+        datasets.len(),
+        (total as f64) / 1e6,
+        std::env::consts::ARCH
+    );
+    for ds in datasets {
+        println!(
+            "  - {:<24} {:>10} B  hash64={:016x}",
+            ds.name,
+            ds.data.len(),
+            content_hash64(&ds.data)
+        );
+    }
+    println!();
+}
+
+/// Returns a deterministic Fisher-Yates permutation of `0..n` for randomized codec run order.
+#[must_use]
+pub fn shuffle_indices(n: usize, seed: u64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut st = seed;
+    for i in (1..n).rev() {
+        let j = (splitmix64(&mut st) as usize) % (i + 1);
+        order.swap(i, j);
+    }
+    order
+}
+
+/// Reusable, zero-per-call-allocation `ZXC` compression and decompression context wrapper
+/// (checksums disabled to match `Zstd` and `PVLZ` defaults).
+pub struct ZxcCtx {
+    cctx: *mut zxc_sys::zxc_cctx,
+    dctx: *mut zxc_sys::zxc_dctx,
+}
+
+impl Default for ZxcCtx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ZxcCtx {
+    /// Allocates persistent `zxc_cctx` and `zxc_dctx` with checksums disabled.
+    #[must_use]
+    pub fn new() -> Self {
+        // SAFETY: FFI constructors return heap-allocated opaque pointers or NULL on OOM.
+        unsafe {
+            let cctx = zxc_sys::zxc_create_cctx();
+            let dctx = zxc_sys::zxc_create_dctx();
+            assert!(!cctx.is_null(), "zxc_create_cctx failed");
+            assert!(!dctx.is_null(), "zxc_create_dctx failed");
+            assert_eq!(
+                zxc_sys::zxc_cctx_set_param(cctx, zxc_sys::ZXC_C_CHECKSUM, 0),
+                zxc_sys::ZXC_OK
+            );
+            assert_eq!(
+                zxc_sys::zxc_dctx_set_param(dctx, zxc_sys::ZXC_D_CHECKSUM, 0),
+                zxc_sys::ZXC_OK
+            );
+            Self { cctx, dctx }
+        }
+    }
+
+    /// Maximum compressed buffer size for `src_len` input bytes.
+    #[must_use]
+    pub fn compress_bound(src_len: usize) -> usize {
+        // SAFETY: pure size calculation with no pointer dereferences.
+        unsafe { zxc_sys::zxc_compress_bound(src_len) }
+    }
+
+    /// Compresses `src` into `dst` at `level` (`1..=7`) reusing the persistent `zxc_cctx`.
+    pub fn compress_into(&mut self, level: i32, src: &[u8], dst: &mut [u8]) -> usize {
+        // SAFETY: `self.cctx` is valid; `src` and `dst` pointers match their slice lengths.
+        unsafe {
+            assert_eq!(
+                zxc_sys::zxc_cctx_set_param(self.cctx, zxc_sys::ZXC_C_LEVEL, i64::from(level)),
+                zxc_sys::ZXC_OK,
+                "invalid ZXC level {level}"
+            );
+            let n = zxc_sys::zxc_compress_cctx(
+                self.cctx,
+                src.as_ptr().cast(),
+                src.len(),
+                dst.as_mut_ptr().cast(),
+                dst.len(),
+            );
+            assert!(n >= 0, "zxc_compress_cctx failed with code {n}");
+            n as usize
+        }
+    }
+
+    /// Decompresses `src` into `dst` reusing the persistent `zxc_dctx`.
+    pub fn decompress_into(&mut self, src: &[u8], dst: &mut [u8]) -> usize {
+        // SAFETY: `self.dctx` is valid; `src` and `dst` pointers match their slice lengths.
+        unsafe {
+            let n = zxc_sys::zxc_decompress_dctx(
+                self.dctx,
+                src.as_ptr().cast(),
+                src.len(),
+                dst.as_mut_ptr().cast(),
+                dst.len(),
+            );
+            assert!(n >= 0, "zxc_decompress_dctx failed with code {n}");
+            n as usize
+        }
+    }
+}
+
+impl Drop for ZxcCtx {
+    fn drop(&mut self) {
+        // SAFETY: pointers were allocated by `zxc_create_cctx` / `zxc_create_dctx`.
+        unsafe {
+            zxc_sys::zxc_free_cctx(self.cctx);
+            zxc_sys::zxc_free_dctx(self.dctx);
+        }
+    }
 }
 
 fn load_dir_datasets(dir: &Path) -> Vec<Dataset> {

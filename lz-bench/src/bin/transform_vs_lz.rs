@@ -7,8 +7,17 @@
 //! `lz4_flex` and `zxc-compress` (`Fastest` / `Default`) on compression ratio, encode MB/s, and
 //! decode MB/s, and measures `execute_with(StreamData::Borrowed)` overhead vs direct `execute`.
 
+use std::hint::black_box;
+
 use lz::transform::{LzStreamsBuf, MatchMode, StreamData, execute, execute_with, split_into};
-use lz_bench::{bench_median, geomean, load_datasets, parse_bench_args, ratio, throughput_mbs};
+use lz_bench::{
+    ZxcCtx, bench_median, geomean, load_datasets, parse_bench_args, print_corpus_manifest, ratio,
+    throughput_mbs,
+};
+
+/// Minimal 6-stream container header overhead (`4B magic + 4B raw_len + 4B num_seqs + 4*4B stream
+/// lengths = 28 B`) charged to `lz::transform` ratios for fair framing accounting.
+const TRANSFORM_HEADER_BYTES: usize = 28;
 
 struct Metrics {
     ratio: f64,
@@ -17,7 +26,8 @@ struct Metrics {
 }
 
 fn total_stream_bytes(buf: &LzStreamsBuf) -> usize {
-    buf.literals().len()
+    TRANSFORM_HEADER_BYTES
+        + buf.literals().len()
         + buf.tokens().len()
         + buf.offsets_lo().len()
         + buf.offsets_hi().len()
@@ -89,22 +99,25 @@ fn bench_lz4(data: &[u8], iters: usize) -> Metrics {
     }
 }
 
-fn bench_zxc(data: &[u8], level: zxc::Level, iters: usize) -> Metrics {
-    let opts = zxc::CompressOptions::with_level(level);
-    let mut comp = vec![0u8; zxc::compress_bound(data.len())];
+fn bench_zxc(data: &[u8], level: i32, zxc_ctx: &mut ZxcCtx, iters: usize) -> Metrics {
+    let mut comp = vec![0u8; ZxcCtx::compress_bound(data.len())];
     let mut comp_len = 0usize;
     let enc_dur = bench_median(1, iters, || {
-        comp_len = zxc::compress_to(data, &mut comp, &opts).expect("zxc compress");
+        comp_len = zxc_ctx.compress_into(level, data, &mut comp);
+        black_box(&comp[..comp_len]);
     });
     let wire = &comp[..comp_len];
 
-    let mut out = vec![0u8; data.len()];
-    let dec_dur = bench_median(1, iters, || {
-        let n = zxc::decompress_to(wire, &mut out, &zxc::DecompressOptions::default())
-            .expect("zxc decompress");
-        assert_eq!(n, data.len());
-    });
+    let mut out = vec![0xA5u8; data.len()];
+    let n_check = zxc_ctx.decompress_into(wire, &mut out);
+    assert_eq!(n_check, data.len());
     assert_eq!(out, data, "zxc roundtrip mismatch");
+
+    let dec_dur = bench_median(1, iters, || {
+        let n = zxc_ctx.decompress_into(wire, &mut out);
+        assert_eq!(n, data.len());
+        black_box(&out[..n]);
+    });
 
     Metrics {
         ratio: ratio(data.len(), comp_len),
@@ -116,8 +129,15 @@ fn bench_zxc(data: &[u8], level: zxc::Level, iters: usize) -> Metrics {
 fn main() {
     let cfg = parse_bench_args();
     let datasets = load_datasets(&cfg);
+    print_corpus_manifest(&datasets);
+    let mut zxc_ctx = ZxcCtx::new();
 
-    println!("# Suite 1: Pure LZ Transform (`lz::transform`) vs LZ4 & ZXC");
+    println!(
+        "# Suite 1: Pure LZ Transform (`lz::transform`, +28B framing) vs LZ4 & ZXC (persistent ctx)"
+    );
+    println!(
+        "Note: `lz::transform` executes pre-split in-memory streams; LZ4 and ZXC parse single-buffer wire frames."
+    );
     println!();
     println!("| Dataset | Codec | Ratio | Enc MB/s | Dec MB/s | Borrowed `execute_with` MB/s |");
     println!("| :--- | :--- | ---: | ---: | ---: | ---: |");
@@ -140,8 +160,8 @@ fn main() {
         let (m_bal, b_bal) = bench_transform(&ds.data, MatchMode::Balanced, cfg.iters);
         let (m_opt, b_opt) = bench_transform(&ds.data, MatchMode::Optimal, cfg.iters);
         let m_lz4 = bench_lz4(&ds.data, cfg.iters);
-        let m_zxc_fast = bench_zxc(&ds.data, zxc::Level::Fastest, cfg.iters);
-        let m_zxc_def = bench_zxc(&ds.data, zxc::Level::Default, cfg.iters);
+        let m_zxc_fast = bench_zxc(&ds.data, 1, &mut zxc_ctx, cfg.iters);
+        let m_zxc_def = bench_zxc(&ds.data, 3, &mut zxc_ctx, cfg.iters);
 
         let rows = [
             (0, &m_fast, Some(b_fast)),

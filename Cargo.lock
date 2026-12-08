@@ -186,6 +186,7 @@ dependencies = [
  "pivco",
  "zstd",
  "zxc-compress",
+ "zxc-compress-sys",
 ]
 
 [[package]]
