@@ -186,6 +186,7 @@ dependencies = [
  "pivco",
  "zstd",
  "zxc-compress",
+ "zxc-compress-sys",
 ]
 
 [[package]]
@@ -252,9 +253,9 @@ dependencies = [
 
 [[package]]
 name = "pivco"
-version = "0.1.0-unstable.1"
+version = "0.1.0-unstable.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94f8ae7b7af7c7fd4684e8593f415374879cec01993bc2e8753881a1da0a0cb5"
+checksum = "64d226f82f9723e0173ad5a79bfbaf56087a8e44a61bfe866788ac1271141c73"
 dependencies = [
  "num-traits",
 ]

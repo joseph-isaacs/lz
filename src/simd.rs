@@ -251,6 +251,7 @@ static OVERLAP_STRIDE_32: [usize; 16] = {
 };
 
 #[cfg(target_arch = "aarch64")]
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) unsafe fn prefetch_l1(ptr: *const u8) {
     unsafe {
@@ -262,6 +263,7 @@ pub(crate) unsafe fn prefetch_l1(ptr: *const u8) {
     }
 }
 
+#[allow(dead_code)]
 #[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 pub(crate) unsafe fn prefetch_l1(_ptr: *const u8) {}

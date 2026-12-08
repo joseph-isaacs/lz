@@ -610,6 +610,7 @@ pub(crate) fn try_encode_pvlz_stride_split(
         ByteOptions::ph()
             .with_max_depth(8)
             .with_block_size(MAX_BYTE_BLOCK_SIZE)
+            .with_sampled_histograms(true)
     } else {
         ByteOptions::pha()
             .with_max_depth(9)

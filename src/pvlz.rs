@@ -75,7 +75,6 @@ use crate::simd::copy_window_match;
 use crate::simd::copy16_neon;
 use crate::simd::copy32_neon;
 use crate::simd::max_u8_slice;
-use crate::simd::prefetch_l1;
 use crate::simd::read_u64_le_ptr;
 use crate::simd::wildcopy_step16;
 use crate::simd::wildcopy_step32_cold;
@@ -86,11 +85,112 @@ use crate::stage_prof::sp_now;
 // General-Purpose Serialized Stream Codec (`PVLZ` Wire Format)
 // ============================================================================
 
+/// Frame flag bit 0: multi-block table present.
+const PVLZ_FLAG_MULTI: u8 = 0x01;
+/// Frame flag bit 1: trailing 8-byte little-endian content checksum present.
+const PVLZ_FLAG_CHECKSUM: u8 = 0x02;
+const PVLZ_KNOWN_FLAGS: u8 = PVLZ_FLAG_MULTI | PVLZ_FLAG_CHECKSUM;
+
+/// Fast, portable, 4-lane unrolled 64-bit content checksum (~20 GB/s on ARM64).
+#[inline]
+pub(crate) fn pvlz_content_checksum(data: &[u8]) -> u64 {
+    const P1: u64 = 0x9E37_79B1_85EB_CA87;
+    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const P3: u64 = 0x1656_67B1_9E37_79F9;
+    const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+    let mut acc0 = P1.wrapping_add(data.len() as u64);
+    let mut acc1 = P2;
+    let mut acc2 = P3;
+    let mut acc3 = P4;
+    let (chunks, rem32) = data.as_chunks::<32>();
+    for ch in chunks {
+        let w0 = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+        let w1 = u64::from_le_bytes([ch[8], ch[9], ch[10], ch[11], ch[12], ch[13], ch[14], ch[15]]);
+        let w2 = u64::from_le_bytes([
+            ch[16], ch[17], ch[18], ch[19], ch[20], ch[21], ch[22], ch[23],
+        ]);
+        let w3 = u64::from_le_bytes([
+            ch[24], ch[25], ch[26], ch[27], ch[28], ch[29], ch[30], ch[31],
+        ]);
+        acc0 = acc0
+            .wrapping_add(w0.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1);
+        acc1 = acc1
+            .wrapping_add(w1.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1);
+        acc2 = acc2
+            .wrapping_add(w2.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1);
+        acc3 = acc3
+            .wrapping_add(w3.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1);
+    }
+    let mut hash = acc0
+        .rotate_left(1)
+        .wrapping_add(acc1.rotate_left(7))
+        .wrapping_add(acc2.rotate_left(12))
+        .wrapping_add(acc3.rotate_left(18));
+    let (tail_chunks, rem8) = rem32.as_chunks::<8>();
+    for ch in tail_chunks {
+        let word = u64::from_le_bytes(*ch);
+        hash ^= word.wrapping_mul(P2).rotate_left(31).wrapping_mul(P1);
+        hash = hash.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+    }
+    for &byte in rem8 {
+        hash ^= u64::from(byte).wrapping_mul(P3);
+        hash = hash.rotate_left(11).wrapping_mul(P1);
+    }
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(P2);
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(P3);
+    hash ^ (hash >> 32)
+}
+
+/// Fast `< 8 µs` incompressible block screen for `Optimal` (`lit_qbits >= 30` and `< 0.5%` 4B hash hits).
+fn is_block_incompressible_fast(block: &[u8]) -> bool {
+    if block.len() < 8_192 {
+        return false;
+    }
+    let mut seen = [u32::MAX; 4096];
+    let step = (block.len() / 2048).next_power_of_two().max(1);
+    let mut hits = 0usize;
+    let mut pos = 0usize;
+    let limit = block.len() - 4;
+    while pos <= limit {
+        let v = u32::from_le_bytes([block[pos], block[pos + 1], block[pos + 2], block[pos + 3]]);
+        let h = (v.wrapping_mul(0x9E37_79B1) >> 20) as usize;
+        if seen[h] == v {
+            hits += 1;
+            if hits >= 10 {
+                return false;
+            }
+        } else {
+            seen[h] = v;
+        }
+        pos += step;
+    }
+    true
+}
+
 /// Returns the uncompressed byte length recorded in a [`compress_bytes`] `PVLZ` header.
 pub fn decompressed_len(wire: &[u8]) -> Result<usize> {
     lz_ensure!(wire.len() >= 16, "Truncated PVLZ frame header");
     lz_ensure!(wire[..4] == PVLZ_MAGIC, "Invalid PVLZ magic bytes");
     lz_ensure_eq!(wire[4], PVLZ_VERSION, "Unsupported PVLZ version");
+    lz_ensure!(
+        (wire[5] & !PVLZ_KNOWN_FLAGS) == 0,
+        "Unsupported PVLZ frame flags: {:#04x}",
+        wire[5]
+    );
+    lz_ensure!(
+        wire[6] == 0 && wire[7] == 0,
+        "Non-zero reserved bytes in PVLZ frame header"
+    );
     let raw_len = u64::from_le_bytes([
         wire[8], wire[9], wire[10], wire[11], wire[12], wire[13], wire[14], wire[15],
     ]);
@@ -105,6 +205,21 @@ pub fn compress_bytes(input: &[u8], level: LzPivcoLevel) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Compresses `input` into a `PVLZ` frame with an opt-in trailing 64-bit content checksum
+/// verified automatically by [`decompress_bytes`] / [`decompress_bytes_into`].
+pub fn compress_bytes_with_checksum(
+    input: &[u8],
+    level: LzPivcoLevel,
+    enc: &mut LzPivcoEncoder,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    compress_bytes_with(input, level, enc, out)?;
+    out[5] |= PVLZ_FLAG_CHECKSUM;
+    let cksum = pvlz_content_checksum(input);
+    out.extend_from_slice(&cksum.to_le_bytes());
+    Ok(())
+}
+
 /// Compresses `input` into `out` reusing `enc`'s pre-allocated scratch buffers.
 pub fn compress_bytes_with(
     input: &[u8],
@@ -117,7 +232,7 @@ pub fn compress_bytes_with(
     *enc.pvlz_prev_nib_trees = [None, None];
     enc.pvlz_prev_was_litsub = false;
     let block_size = match level {
-        LzPivcoLevel::Warp => 262_144,
+        LzPivcoLevel::Warp | LzPivcoLevel::Ultra => 262_144,
         LzPivcoLevel::Hyper
         | LzPivcoLevel::Turbo
         | LzPivcoLevel::Sprint
@@ -126,7 +241,7 @@ pub fn compress_bytes_with(
         _ => PVLZ_BLOCK_SIZE,
     };
     let multi = input.len() > block_size;
-    let flags: u8 = u8::from(multi);
+    let flags: u8 = if multi { PVLZ_FLAG_MULTI } else { 0 };
     out.extend_from_slice(&PVLZ_MAGIC);
     out.push(PVLZ_VERSION);
     out.push(flags);
@@ -137,10 +252,15 @@ pub fn compress_bytes_with(
         return Ok(());
     }
 
+    if level == LzPivcoLevel::Ultra {
+        let state = enc.ultra_state_mut();
+        return crate::ultra::compress_pvlz_ultra_blocks(input, multi, state, out);
+    }
+
     let max_win = match level {
         LzPivcoLevel::Warp | LzPivcoLevel::Hyper | LzPivcoLevel::Turbo => MAX_OFF_TURBO,
         LzPivcoLevel::Sprint | LzPivcoLevel::Rapid | LzPivcoLevel::RapidOpt => 65_536,
-        LzPivcoLevel::High | LzPivcoLevel::Optimal => PVLZ_WIN_OPT,
+        LzPivcoLevel::High | LzPivcoLevel::Optimal | LzPivcoLevel::Ultra => PVLZ_WIN_OPT,
         LzPivcoLevel::Fast | LzPivcoLevel::Balanced => PVLZ_WIN_FAST,
     };
 
@@ -341,7 +461,7 @@ pub(crate) fn write_pvlz_substream(
         LzPivcoLevel::Balanced => {
             bopts.pha_enabled && data.len() >= 1_152 && max_cnt * 6 >= (data.len() as u64)
         }
-        LzPivcoLevel::High | LzPivcoLevel::Optimal => bopts.pha_enabled,
+        LzPivcoLevel::High | LzPivcoLevel::Optimal | LzPivcoLevel::Ultra => bopts.pha_enabled,
     };
 
     let min_save = ((data.len() * min_save_num) >> 8) + 12;
@@ -1401,7 +1521,7 @@ pub(crate) fn encode_pvlz_v7_block_raw(
         LzPivcoLevel::Balanced => ByteOptions::pha()
             .with_block_size(MAX_BYTE_BLOCK_SIZE)
             .with_max_depth(10),
-        LzPivcoLevel::High | LzPivcoLevel::Optimal => ByteOptions::pha()
+        LzPivcoLevel::High | LzPivcoLevel::Optimal | LzPivcoLevel::Ultra => ByteOptions::pha()
             .with_block_size(MAX_BYTE_BLOCK_SIZE)
             .with_joint_effort(JointEffort::Auto),
     };
@@ -1419,7 +1539,7 @@ pub(crate) fn encode_pvlz_v7_block_raw(
         | LzPivcoLevel::RapidOpt
         | LzPivcoLevel::Fast => 12,
         LzPivcoLevel::Balanced => 8,
-        LzPivcoLevel::High | LzPivcoLevel::Optimal => 4,
+        LzPivcoLevel::High | LzPivcoLevel::Optimal | LzPivcoLevel::Ultra => 4,
     };
 
     let saved_rep = *rep;
@@ -1444,9 +1564,15 @@ pub(crate) fn encode_pvlz_v7_block_raw(
         LzPivcoLevel::High => encode_pvlz_block_l6_lazy2(
             slice, b_start, b_end, rep, ht_base, lit_qbits, track_sub, enc,
         ),
-        LzPivcoLevel::Optimal => encode_pvlz_block_l9(
-            slice, b_start, b_end, rep, ht_base, lit_qbits, track_sub, enc,
-        ),
+        LzPivcoLevel::Optimal | LzPivcoLevel::Ultra => {
+            if lit_qbits >= 30 && is_block_incompressible_fast(&slice[b_start..b_end]) {
+                0
+            } else {
+                encode_pvlz_block_l9(
+                    slice, b_start, b_end, rep, ht_base, lit_qbits, track_sub, enc,
+                )
+            }
+        }
     };
     sp_add!(ENC_LZ, tlz);
 
@@ -1589,7 +1715,9 @@ pub(crate) fn encode_pvlz_v7_block_raw(
         if lit_qbits <= 26 && 24 + raw_est_bytes < lz_wire_len {
             enc.stream_tmp.clear();
             let pure_opts = if level == LzPivcoLevel::Fast {
-                ByteOptions::ph().with_block_size(MAX_BYTE_BLOCK_SIZE)
+                ByteOptions::ph()
+                    .with_block_size(MAX_BYTE_BLOCK_SIZE)
+                    .with_sampled_histograms(true)
             } else {
                 ByteOptions::pha().with_block_size(MAX_BYTE_BLOCK_SIZE)
             };
@@ -1653,20 +1781,51 @@ pub fn decompress_bytes_into(
         "PVLZ output buffer too small ({} < {total_len})",
         out.len()
     );
+    let flags = wire[5];
+    let has_checksum = (flags & PVLZ_FLAG_CHECKSUM) != 0;
+    let (payload, expected_cksum) = if has_checksum {
+        lz_ensure!(wire.len() >= 24, "Truncated PVLZ checksum trailer");
+        let split = wire.len() - 8;
+        let expected = u64::from_le_bytes([
+            wire[split],
+            wire[split + 1],
+            wire[split + 2],
+            wire[split + 3],
+            wire[split + 4],
+            wire[split + 5],
+            wire[split + 6],
+            wire[split + 7],
+        ]);
+        (&wire[..split], Some(expected))
+    } else {
+        (wire, None)
+    };
     if total_len == 0 {
+        lz_ensure_eq!(
+            payload.len(),
+            16,
+            "Unexpected trailing bytes in empty PVLZ frame"
+        );
+        if let Some(expected) = expected_cksum {
+            lz_ensure_eq!(
+                pvlz_content_checksum(&[]),
+                expected,
+                "PVLZ content checksum mismatch"
+            );
+        }
         return Ok(0);
     }
     let out = &mut out[..total_len];
 
     *dec.pvlz_prev_trees = [None, None, None];
     *dec.pvlz_prev_nib_trees = [None, None];
-    let flags = wire[5];
-    let multi = (flags & 1) != 0;
+    let multi = (flags & PVLZ_FLAG_MULTI) != 0;
     let mut rep = [1usize, 4, 8, 16];
 
     if multi {
-        lz_ensure!(wire.len() >= 20, "Truncated PVLZ multi-block header");
-        let num_blocks = u32::from_le_bytes([wire[16], wire[17], wire[18], wire[19]]) as usize;
+        lz_ensure!(payload.len() >= 20, "Truncated PVLZ multi-block header");
+        let num_blocks =
+            u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]) as usize;
         let table_end = 20usize
             .checked_add(
                 num_blocks
@@ -1674,20 +1833,21 @@ pub fn decompress_bytes_into(
                     .ok_or_else(|| lz_err!("PVLZ block table overflow"))?,
             )
             .ok_or_else(|| lz_err!("PVLZ block table offset overflow"))?;
-        lz_ensure!(table_end <= wire.len(), "Truncated PVLZ block table");
+        lz_ensure!(table_end <= payload.len(), "Truncated PVLZ block table");
 
         let mut w_cursor = table_end;
         let mut out_pos = 0usize;
         for b_idx in 0..num_blocks {
             let t = 20 + b_idx * 4;
             let b_len =
-                u32::from_le_bytes([wire[t], wire[t + 1], wire[t + 2], wire[t + 3]]) as usize;
+                u32::from_le_bytes([payload[t], payload[t + 1], payload[t + 2], payload[t + 3]])
+                    as usize;
             lz_ensure!(
-                w_cursor + b_len <= wire.len(),
+                w_cursor + b_len <= payload.len(),
                 "Truncated PVLZ block {b_idx}"
             );
             let written = decode_pvlz_block(
-                &wire[w_cursor..w_cursor + b_len],
+                &payload[w_cursor..w_cursor + b_len],
                 &mut rep,
                 dec,
                 out,
@@ -1698,12 +1858,23 @@ pub fn decompress_bytes_into(
             out_pos += written;
         }
         lz_ensure_eq!(out_pos, total_len, "PVLZ multi-block output mismatch");
-        Ok(total_len)
+        lz_ensure_eq!(
+            w_cursor,
+            payload.len(),
+            "Unexpected trailing bytes in PVLZ multi-block frame"
+        );
     } else {
-        let written = decode_pvlz_block(&wire[16..], &mut rep, dec, out, 0, true)?;
+        let written = decode_pvlz_block(&payload[16..], &mut rep, dec, out, 0, true)?;
         lz_ensure_eq!(written, total_len, "PVLZ single-block output mismatch");
-        Ok(total_len)
     }
+    if let Some(expected) = expected_cksum {
+        lz_ensure_eq!(
+            pvlz_content_checksum(out),
+            expected,
+            "PVLZ content checksum mismatch"
+        );
+    }
+    Ok(total_len)
 }
 
 pub(crate) fn decode_pvlz_block(
@@ -1741,6 +1912,19 @@ pub(crate) fn decode_pvlz_block(
         lz_ensure_eq!(n, block_raw_len, "PurePivco block length mismatch");
         sp_add!(DEC_RAW_STRIDE, tr);
         return Ok(block_raw_len);
+    }
+    if mode == crate::ultra::PVLZ_MODE_ULTRA {
+        let state = dec
+            .ultra_dec
+            .get_or_insert_with(|| Box::new(crate::ultra::UltraDecoderState::new()));
+        return crate::ultra::decode_pvlz_ultra_block(
+            bwire,
+            block_raw_len,
+            state,
+            &mut dec.byte_dec,
+            out,
+            out_start,
+        );
     }
     if mode == 7 {
         lz_ensure!(
@@ -2008,15 +2192,16 @@ unsafe fn unpack_pvlz_col_batch16(
     lls: &mut [u32; 16],
     mls: &mut [u32; 16],
     offs: &mut [u32; 16],
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, bool)> {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     unsafe {
         use core::arch::aarch64::{
             vaddlvq_u8, vaddq_u8, vaddq_u32, vaddv_u8, vandq_u8, vbslq_u8, vceqq_u8, vcgeq_u8,
             vdupq_n_u8, vdupq_n_u32, vextq_u8, vget_high_u8, vget_high_u16, vget_low_u8,
-            vget_low_u16, vld1q_u8, vld1q_u8_x2, vmaxvq_u8, vminvq_u8, vmovl_u8, vmovl_u16,
-            vqtbl2q_u8, vreinterpretq_u16_u8, vreinterpretq_u32_u16, vshrq_n_u8, vst1q_u8,
-            vst1q_u32, vsubq_u8, vzip1q_u8, vzip1q_u16, vzip2q_u8, vzip2q_u16,
+            vget_low_u16, vld1q_u8, vld1q_u8_x2, vmaxvq_u8, vminq_u32, vminvq_u8, vminvq_u32,
+            vmovl_u8, vmovl_u16, vqtbl2q_u8, vreinterpretq_u16_u8, vreinterpretq_u32_u16,
+            vshrq_n_u8, vst1q_u8, vst1q_u32, vsubq_u8, vzip1q_u8, vzip1q_u16, vzip2q_u8,
+            vzip2q_u16,
         };
         const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
@@ -2042,7 +2227,9 @@ unsafe fn unpack_pvlz_col_batch16(
         vst1q_u32(mls.as_mut_ptr().add(8), vmovl_u16(vget_low_u16(ml_hi16)));
         vst1q_u32(mls.as_mut_ptr().add(12), vmovl_u16(vget_high_u16(ml_hi16)));
 
+        let mut all_simple = true;
         if vmaxvq_u8(ll4) == 15 {
+            all_simple = false;
             let w = vld1q_u8(BIT_WEIGHTS.as_ptr());
             let eq = vandq_u8(vceqq_u8(ll4, vdupq_n_u8(15)), w);
             let mut mask =
@@ -2057,6 +2244,7 @@ unsafe fn unpack_pvlz_col_batch16(
             }
         }
         if vmaxvq_u8(ml4) == 15 {
+            all_simple = false;
             let w = vld1q_u8(BIT_WEIGHTS.as_ptr());
             let eq = vandq_u8(vceqq_u8(ml4, vdupq_n_u8(15)), w);
             let mut mask =
@@ -2103,33 +2291,27 @@ unsafe fn unpack_pvlz_col_batch16(
         let w23_hi = vreinterpretq_u16_u8(vzip2q_u8(b2, zero));
         let one32 = vdupq_n_u32(1);
 
-        vst1q_u32(
-            offs.as_mut_ptr(),
-            vaddq_u32(vreinterpretq_u32_u16(vzip1q_u16(w01_lo, w23_lo)), one32),
-        );
-        vst1q_u32(
-            offs.as_mut_ptr().add(4),
-            vaddq_u32(vreinterpretq_u32_u16(vzip2q_u16(w01_lo, w23_lo)), one32),
-        );
-        vst1q_u32(
-            offs.as_mut_ptr().add(8),
-            vaddq_u32(vreinterpretq_u32_u16(vzip1q_u16(w01_hi, w23_hi)), one32),
-        );
-        vst1q_u32(
-            offs.as_mut_ptr().add(12),
-            vaddq_u32(vreinterpretq_u32_u16(vzip2q_u16(w01_hi, w23_hi)), one32),
-        );
+        let o0 = vaddq_u32(vreinterpretq_u32_u16(vzip1q_u16(w01_lo, w23_lo)), one32);
+        let o1 = vaddq_u32(vreinterpretq_u32_u16(vzip2q_u16(w01_lo, w23_lo)), one32);
+        let o2 = vaddq_u32(vreinterpretq_u32_u16(vzip1q_u16(w01_hi, w23_hi)), one32);
+        let o3 = vaddq_u32(vreinterpretq_u32_u16(vzip2q_u16(w01_hi, w23_hi)), one32);
+        vst1q_u32(offs.as_mut_ptr(), o0);
+        vst1q_u32(offs.as_mut_ptr().add(4), o1);
+        vst1q_u32(offs.as_mut_ptr().add(8), o2);
+        vst1q_u32(offs.as_mut_ptr().add(12), o3);
 
-        if vminvq_u8(hi) >= 3 {
+        let min_off = if vminvq_u8(hi) >= 3 {
             *r2 = offs[13];
             *r1 = offs[14];
             *r0 = offs[15];
+            vminvq_u32(vminq_u32(vminq_u32(o0, o1), vminq_u32(o2, o3)))
         } else {
             let mut tr0 = *r0;
             let mut tr1 = *r1;
             let mut tr2 = *r2;
             let mut hi_arr = [0u8; 16];
             vst1q_u8(hi_arr.as_mut_ptr(), hi);
+            let mut mo = u32::MAX;
             for i in 0..16 {
                 let h = *hi_arr.get_unchecked(i);
                 let o_raw = *offs.get_unchecked(i);
@@ -2139,13 +2321,15 @@ unsafe fn unpack_pvlz_col_batch16(
                 tr2 = core::hint::select_unpredictable(h >= 2, tr1, tr2);
                 tr1 = core::hint::select_unpredictable(h >= 1, tr0, tr1);
                 tr0 = o;
+                mo = mo.min(o);
                 *offs.get_unchecked_mut(i) = o;
             }
             *r0 = tr0;
             *r1 = tr1;
             *r2 = tr2;
-        }
-        Some((batch_lit, batch_out))
+            mo
+        };
+        Some((batch_lit, batch_out, all_simple && min_off >= 32))
     }
 
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
@@ -2204,7 +2388,7 @@ unsafe fn unpack_pvlz_col_batch16(
         *r0 = tr0;
         *r1 = tr1;
         *r2 = tr2;
-        Some((batch_lit, batch_out))
+        Some((batch_lit, batch_out, false))
     }
 }
 
@@ -2274,7 +2458,7 @@ pub(crate) fn exec_pvlz_col_block<const CHECK_OFF: bool>(
             let saved_ell = ell_p;
             let saved_eml = eml_p;
             let saved_reps = (r0, r1, r2);
-            let Some((batch_lit, batch_out)) = unpack_pvlz_col_batch16(
+            let Some((batch_lit, batch_out, all_simple)) = unpack_pvlz_col_batch16(
                 tok_base.add(seq_idx),
                 of_hi_base.add(seq_idx),
                 &mut oe_p,
@@ -2306,41 +2490,54 @@ pub(crate) fn exec_pvlz_col_block<const CHECK_OFF: bool>(
                 break;
             }
 
-            for i in 0..16usize {
-                let ll = *lls.get_unchecked(i) as usize;
-                let ml = *mls.get_unchecked(i) as usize;
-                let off = *offs.get_unchecked(i) as usize;
-                let match_out_p = out_p.add(ll);
-                let next_out_p = match_out_p.add(ml);
-                if CHECK_OFF {
-                    let cur_out_pos = match_out_p.offset_from(out_base) as usize;
-                    lz_ensure!(off > 0 && off <= cur_out_pos, "Invalid PVLZ-Col offset");
+            if all_simple && !CHECK_OFF {
+                // Zero-branch fast path: all 16 sequences have `ll <= 14`, `ml <= 18`, `off >= 32`.
+                for i in 0..16usize {
+                    let ll = *lls.get_unchecked(i) as usize;
+                    let ml = *mls.get_unchecked(i) as usize;
+                    let off = *offs.get_unchecked(i) as usize;
+                    copy16_neon(out_p, lit_p);
+                    let match_out_p = out_p.add(ll);
+                    copy32_neon(match_out_p, match_out_p.sub(off));
+                    lit_p = lit_p.add(ll);
+                    out_p = match_out_p.add(ml);
                 }
-                let sp = match_out_p.sub(off);
-
-                prefetch_l1(sp);
-                copy16_neon(out_p, lit_p);
-                if ll > 16 {
-                    wildcopy_step32_cold(out_p.add(16), lit_p.add(16), ll - 16);
-                }
-                lit_p = lit_p.add(ll);
-
-                if off >= 32 {
-                    copy32_neon(match_out_p, sp);
-                    if ml > 32 {
-                        wildcopy_step32_cold(match_out_p.add(32), sp.add(32), ml - 32);
+            } else {
+                for i in 0..16usize {
+                    let ll = *lls.get_unchecked(i) as usize;
+                    let ml = *mls.get_unchecked(i) as usize;
+                    let off = *offs.get_unchecked(i) as usize;
+                    let match_out_p = out_p.add(ll);
+                    let next_out_p = match_out_p.add(ml);
+                    if CHECK_OFF {
+                        let cur_out_pos = match_out_p.offset_from(out_base) as usize;
+                        lz_ensure!(off > 0 && off <= cur_out_pos, "Invalid PVLZ-Col offset");
                     }
-                } else if off >= 16 {
-                    copy16_neon(match_out_p, sp);
-                    if ml > 16 {
-                        wildcopy_step16(match_out_p.add(16), sp.add(16), ml - 16);
+                    let sp = match_out_p.sub(off);
+
+                    copy16_neon(out_p, lit_p);
+                    if ll > 16 {
+                        wildcopy_step32_cold(out_p.add(16), lit_p.add(16), ll - 16);
                     }
-                } else if off >= ml {
-                    copy16_neon(match_out_p, sp);
-                } else {
-                    copy_pak_overlap_cold(match_out_p, off, ml);
+                    lit_p = lit_p.add(ll);
+
+                    if off >= 32 {
+                        copy32_neon(match_out_p, sp);
+                        if ml > 32 {
+                            wildcopy_step32_cold(match_out_p.add(32), sp.add(32), ml - 32);
+                        }
+                    } else if off >= 16 {
+                        copy16_neon(match_out_p, sp);
+                        if ml > 16 {
+                            wildcopy_step16(match_out_p.add(16), sp.add(16), ml - 16);
+                        }
+                    } else if off >= ml {
+                        copy16_neon(match_out_p, sp);
+                    } else {
+                        copy_pak_overlap_cold(match_out_p, off, ml);
+                    }
+                    out_p = next_out_p;
                 }
-                out_p = next_out_p;
             }
             seq_idx += 16;
         }
@@ -2697,7 +2894,7 @@ unsafe fn exec_pvlz_v7_fast<const LITSUB: bool, const CHECK_OFF: bool>(
     let tok_tab = PVLZ_TOK_TAB.as_ptr();
     let off_tab = PVLZ_OFF_TAB.as_ptr();
     unsafe {
-        while tok_p < tok_end && bit_pos <= max_bits {
+        while tok_p < tok_end && bit_pos <= max_bits && lit_p <= safe_lit_p && out_p <= safe_out_p {
             let tok = *tok_p;
             let td = *tok_tab.add(usize::from(tok));
             if (td as i64) < 0 {
@@ -2711,14 +2908,9 @@ unsafe fn exec_pvlz_v7_fast<const LITSUB: bool, const CHECK_OFF: bool>(
             let lit_len = ((td & 0xFF) as usize) + ((word as usize) & ll_mask);
             let match_len = (((td >> 8) & 0xFF) as usize) + (((word >> ll_nb) as usize) & ml_mask);
 
-            let rem_lit = (safe_lit_p as usize).saturating_sub(lit_p as usize);
-            let rem_out = (safe_out_p as usize).saturating_sub(out_p as usize);
-            let Some(seq_out) = lit_len.checked_add(match_len) else {
-                break;
-            };
-            if lit_len > rem_lit || seq_out > rem_out {
-                break;
-            }
+            // `td >= 0` guarantees `lit_len <= 261` and `match_len <= 265` (`seq_out <= 526`),
+            // and `lit_p <= safe_lit_p` / `out_p <= safe_out_p` pre-reserve `262` / `528` bytes
+            // ahead of the wildcopy slack boundary.
             let next_lit_p = lit_p.add(lit_len);
             let match_out_p = out_p.add(lit_len);
             let next_out_p = match_out_p.add(match_len);
@@ -2757,7 +2949,6 @@ unsafe fn exec_pvlz_v7_fast<const LITSUB: bool, const CHECK_OFF: bool>(
             }
 
             let sp = match_out_p.sub(off);
-            prefetch_l1(sp);
 
             if LITSUB {
                 if lit_len > 0 {
@@ -2878,6 +3069,8 @@ fn exec_pvlz_v7_block_inner<const LITSUB: bool>(
 
     let safe_out_end = out_block_end.min(out.len().saturating_sub(64));
     let safe_lit_end = lit_total.min(full_lits_padded.len().saturating_sub(48));
+    let fast_out_end = safe_out_end.saturating_sub(528);
+    let fast_lit_end = safe_lit_end.saturating_sub(262);
 
     let tok_ptr = toks.as_ptr();
     let of_ptr = of_codes.as_ptr();
@@ -2885,7 +3078,7 @@ fn exec_pvlz_v7_block_inner<const LITSUB: bool>(
     let bits_ptr = bwire_from_rb.as_ptr();
 
     while i < sc && lit_rel <= safe_lit_end && out_pos <= safe_out_end && bit_pos <= max_bits {
-        if out_pos > out_start {
+        if out_pos > out_start && lit_rel <= fast_lit_end && out_pos <= fast_out_end {
             // Re-derive `out_base_ptr` after any scalar `&mut [u8]` helper calls to preserve
             // Stacked Borrows provenance.
             let out_base_ptr = out.as_mut_ptr();
@@ -2893,7 +3086,7 @@ fn exec_pvlz_v7_block_inner<const LITSUB: bool>(
                 if need_off_check {
                     exec_pvlz_v7_fast::<LITSUB, true>(
                         lit_base_ptr.add(lit_rel),
-                        lit_base_ptr.add(safe_lit_end),
+                        lit_base_ptr.add(fast_lit_end),
                         tok_ptr.add(i),
                         tok_ptr.add(sc),
                         of_ptr.add(i),
@@ -2902,13 +3095,13 @@ fn exec_pvlz_v7_block_inner<const LITSUB: bool>(
                         max_bits,
                         out_base_ptr,
                         out_base_ptr.add(out_pos),
-                        out_base_ptr.add(safe_out_end),
+                        out_base_ptr.add(fast_out_end),
                         rep,
                     )
                 } else {
                     exec_pvlz_v7_fast::<LITSUB, false>(
                         lit_base_ptr.add(lit_rel),
-                        lit_base_ptr.add(safe_lit_end),
+                        lit_base_ptr.add(fast_lit_end),
                         tok_ptr.add(i),
                         tok_ptr.add(sc),
                         of_ptr.add(i),
@@ -2917,7 +3110,7 @@ fn exec_pvlz_v7_block_inner<const LITSUB: bool>(
                         max_bits,
                         out_base_ptr,
                         out_base_ptr.add(out_pos),
-                        out_base_ptr.add(safe_out_end),
+                        out_base_ptr.add(fast_out_end),
                         rep,
                     )
                 }
@@ -3074,6 +3267,18 @@ pub fn compress_with(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     compress_bytes_with(input, level, enc, out)
+}
+
+/// Compresses `input` into `out` with an opt-in 64-bit content checksum, reusing `enc`'s buffers.
+///
+/// Alias for [`compress_bytes_with_checksum`].
+pub fn compress_with_checksum(
+    input: &[u8],
+    level: LzPivcoLevel,
+    enc: &mut LzPivcoEncoder,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    compress_bytes_with_checksum(input, level, enc, out)
 }
 
 /// Decompresses a self-contained `PVLZ` binary frame.

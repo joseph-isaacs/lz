@@ -6,11 +6,12 @@
 //!
 //! # Architecture
 //!
-//! - **General-purpose byte stream (`PVLZ`)**: 10 Pareto-optimal compression tiers
-//!   ([`Level::Warp`] through [`Level::Optimal`]) spanning `> 15 GB/s` raw NEON PAK decode
+//! - **General-purpose byte stream (`PVLZ`)**: 11 Pareto-optimal compression tiers
+//!   ([`Level::Warp`] through [`Level::Ultra`]) spanning `> 15 GB/s` raw NEON PAK decode
 //!   (`Warp`/`Hyper`/`Turbo`), stateless `64 KiB` `u16` offset modes (`Rapid`/`Sprint`/`RapidOpt`),
-//!   NEON `ColLZ-Batch16` (`Fast`/`Balanced`), and `16 MiB` continuous-window optimal DP with
-//!   `PIVCO-PHA`, `litsub`, and reversible pre-filters (`High`/`Optimal`).
+//!   NEON `ColLZ-Batch16` (`Fast`/`Balanced`), `16 MiB` continuous-window optimal DP with
+//!   `PIVCO-PHA`, `litsub`, and reversible pre-filters (`High`/`Optimal`), and `128 MiB`
+//!   pipelined-BST 2-pass 3-path DP (`Ultra`).
 //! - **Columnar block codec ([`mod@column`])**: [`Column`] (`LzPivcoColumn`) with column-wide LCP
 //!   stripping, shared trained dictionaries ([`Dict`] / [`train_dictionary`]), `OP-PHA`
 //!   compressed-domain prefix/range filtering, and block-lazy random row access.
@@ -77,6 +78,7 @@ pub mod rlz;
 mod simd;
 pub mod stage_prof;
 pub mod transform;
+mod ultra;
 
 pub use column::Column;
 pub use column::ColumnDecoder;
@@ -99,7 +101,9 @@ pub use error::Result;
 pub use pvlz::compress;
 pub use pvlz::compress_bytes;
 pub use pvlz::compress_bytes_with;
+pub use pvlz::compress_bytes_with_checksum;
 pub use pvlz::compress_with;
+pub use pvlz::compress_with_checksum;
 pub use pvlz::decompress;
 pub use pvlz::decompress_bytes;
 pub use pvlz::decompress_bytes_into;
