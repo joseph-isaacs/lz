@@ -257,3 +257,68 @@ fn transform_crosses_64k_unchecked_offset_boundary() {
         assert_eq!(out, input);
     }
 }
+
+#[test]
+fn prop_rlz_roundtrip_and_random_pages() {
+    use lz::rlz::{PAGE_SIZE, RlzArchive, RlzMode, RlzScratch};
+
+    Hegel::new(|tc: TestCase| {
+        let input = tc.draw(gs::binary().max_size(24_576));
+        for mode in [RlzMode::RawPak, RlzMode::PivcoPh] {
+            let archive = RlzArchive::compress(&input, mode).expect("RLZ compress must succeed");
+            let wire = archive.into_bytes();
+            let parsed = RlzArchive::from_bytes(wire).expect("RLZ from_bytes must succeed");
+            assert_eq!(parsed.decompressed_len(), input.len());
+            assert_eq!(parsed.num_pages(), input.len().div_ceil(PAGE_SIZE));
+            assert_eq!(parsed.decompress_all().expect("RLZ decompress_all"), input);
+
+            let mut scratch = RlzScratch::new();
+            let mut page_buf = Vec::new();
+            for p in 0..parsed.num_pages() {
+                let n = parsed
+                    .decompress_page_into(p, &mut scratch, &mut page_buf)
+                    .expect("RLZ decompress_page_into");
+                let start = p * PAGE_SIZE;
+                let end = (start + PAGE_SIZE).min(input.len());
+                assert_eq!(n, end - start);
+                assert_eq!(page_buf.as_slice(), &input[start..end]);
+            }
+        }
+    })
+    .settings(hegel_settings())
+    .run();
+}
+
+#[test]
+fn prop_rlz_malformed_inputs_never_panic() {
+    use lz::rlz::{RlzArchive, RlzMode};
+
+    let seed = RlzArchive::compress(&b"hello world! ".repeat(500), RlzMode::PivcoPh)
+        .expect("RLZ seed")
+        .into_bytes();
+
+    Hegel::new(|tc: TestCase| {
+        let wire = if tc.draw(gs::booleans()) {
+            let mut v = seed.clone();
+            let flips = tc.draw(gs::integers::<usize>().min_value(1).max_value(8));
+            for _ in 0..flips {
+                let pos = tc.draw(gs::integers::<usize>().min_value(0).max_value(v.len() - 1));
+                v[pos] ^= tc.draw(gs::integers::<u8>().min_value(1).max_value(255));
+            }
+            if tc.draw(gs::booleans()) {
+                let cut = tc.draw(gs::integers::<usize>().min_value(0).max_value(v.len()));
+                v.truncate(cut);
+            }
+            v
+        } else {
+            tc.draw(gs::binary().max_size(512))
+        };
+
+        if let Ok(archive) = RlzArchive::from_bytes(wire) {
+            let _ = archive.decompress_all();
+            let _ = archive.decompress_page(0);
+        }
+    })
+    .settings(hegel_settings())
+    .run();
+}

@@ -5,7 +5,8 @@
 //!
 //! Provides the 11-tier `PVLZ` general-purpose byte-stream engine (`Warp`, `Hyper`, `Turbo`,
 //! `Sprint`, `Rapid`, `RapidOpt`, `Fast`, `Balanced`, `High`, `Optimal`, `Ultra`), reversible block
-//! pre-filters ([`Prefilter`]), and a zero-copy pluggable LZ77 transform ([`transform`]).
+//! pre-filters ([`Prefilter`]), a zero-copy pluggable LZ77 transform ([`transform`]), and 4 KiB
+//! random-access Relative Lempel-Ziv ([`rlz`]).
 //!
 //! # Quick Start
 //!
@@ -25,6 +26,7 @@ mod pak;
 pub mod prefilter;
 mod pvlz;
 mod rapid;
+pub mod rlz;
 #[allow(dead_code)]
 pub(crate) mod simd;
 pub mod stage_prof;
@@ -38,6 +40,11 @@ mod tests;
 pub use error::Error;
 pub use error::Result;
 pub use prefilter::Prefilter;
+pub use rlz::RlzArchive;
+pub use rlz::RlzDict;
+pub use rlz::RlzMode;
+pub use rlz::RlzOptions;
+pub use rlz::RlzScratch;
 pub use workspace::Decoder;
 pub use workspace::Encoder;
 pub use workspace::Level;
