@@ -3,7 +3,7 @@
 
 //! Suite 3 — End-to-End 3D Pareto Frontier (`PVLZ` vs `Zstd` / `LZ4`).
 //!
-//! Benchmarks all 10 `PVLZ` levels (`Warp` -> `Optimal`) against `Zstd` (`1, 3, 6, 9, 15`) and
+//! Benchmarks all 11 `PVLZ` levels (`Warp` -> `Ultra`) against `Zstd` (`1, 3, 6, 9, 15`) and
 //! `LZ4` (`lz4_flex`), reporting geometric means across all datasets and marking 3D Pareto-optimal
 //! points across `(Ratio, Enc MB/s, Dec MB/s)`.
 
@@ -20,7 +20,7 @@ enum Codec {
 }
 
 impl Codec {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::Pvlz(Level::Warp),
         Self::Pvlz(Level::Hyper),
         Self::Pvlz(Level::Turbo),
@@ -31,6 +31,7 @@ impl Codec {
         Self::Pvlz(Level::Balanced),
         Self::Pvlz(Level::High),
         Self::Pvlz(Level::Optimal),
+        Self::Pvlz(Level::Ultra),
         Self::Lz4,
         Self::Zstd(1),
         Self::Zstd(3),
@@ -51,6 +52,7 @@ impl Codec {
             Self::Pvlz(Level::Balanced) => "PVLZ::Balanced",
             Self::Pvlz(Level::High) => "PVLZ::High",
             Self::Pvlz(Level::Optimal) => "PVLZ::Optimal",
+            Self::Pvlz(Level::Ultra) => "PVLZ::Ultra",
             Self::Pvlz(_) => "PVLZ",
             Self::Lz4 => "LZ4 (lz4_flex)",
             Self::Zstd(1) => "Zstd -1",

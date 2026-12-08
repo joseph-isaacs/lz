@@ -32,6 +32,7 @@ fn prop_pvlz_roundtrip_all_levels() {
         Level::Balanced,
         Level::High,
         Level::Optimal,
+        Level::Ultra,
     ];
 
     Hegel::new(|tc: TestCase| {
@@ -74,6 +75,7 @@ fn prop_malformed_inputs_never_panic() {
         Level::Balanced,
         Level::High,
         Level::Optimal,
+        Level::Ultra,
     ];
     let payload = b"The quick brown fox jumps over the lazy dog.\n".repeat(64);
     let seeds: Vec<Vec<u8>> = levels

@@ -3,8 +3,8 @@
 
 //! Modular, high-performance LZ compression library backed by [`pivco`].
 //!
-//! Provides the 10-tier `PVLZ` general-purpose byte-stream engine (`Warp`, `Hyper`, `Turbo`,
-//! `Sprint`, `Rapid`, `RapidOpt`, `Fast`, `Balanced`, `High`, `Optimal`), reversible block
+//! Provides the 11-tier `PVLZ` general-purpose byte-stream engine (`Warp`, `Hyper`, `Turbo`,
+//! `Sprint`, `Rapid`, `RapidOpt`, `Fast`, `Balanced`, `High`, `Optimal`, `Ultra`), reversible block
 //! pre-filters ([`Prefilter`]), and a zero-copy pluggable LZ77 transform ([`transform`]).
 //!
 //! # Quick Start
@@ -29,6 +29,7 @@ mod rapid;
 pub(crate) mod simd;
 pub mod stage_prof;
 pub mod transform;
+mod ultra;
 mod workspace;
 
 #[cfg(test)]
@@ -55,6 +56,17 @@ pub fn compress(src: &[u8], level: Level) -> Result<Vec<u8>> {
 /// Compresses `src` into `out` as a self-contained `PVLZ` frame using a reusable [`Encoder`].
 pub fn compress_with(src: &[u8], level: Level, enc: &mut Encoder, out: &mut Vec<u8>) -> Result<()> {
     pvlz::compress_bytes_with(src, level, enc, out)
+}
+
+/// Compresses `src` into `out` as a self-contained `PVLZ` frame with an opt-in trailing 64-bit
+/// content checksum verified automatically on decode, using a reusable [`Encoder`].
+pub fn compress_with_checksum(
+    src: &[u8],
+    level: Level,
+    enc: &mut Encoder,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    pvlz::compress_bytes_with_checksum(src, level, enc, out)
 }
 
 /// Inspects and validates the uncompressed byte length recorded in a `PVLZ` frame header.

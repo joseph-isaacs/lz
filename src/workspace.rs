@@ -70,6 +70,9 @@ pub enum Level {
     /// Forward Arrival-State Optimal DP over `64K × 16` NEON Tag Row-Hash + `6B` `8 MiB` long hash
     /// + `16K` `3B` short hash + `PHA` (`L9`, beats `Zstd-9` geomean ratio at `~3.9 GB/s` dec).
     Optimal,
+    /// `Zstd-19`-class tier (`mode = 14`): software-pipelined BST (`128 MiB` window) + `ht2`/`ht3`
+    /// + 2-pass 3-path arrival-state DP + 5 auto-selected literal models + `PIVCO-PHA`.
+    Ultra,
 }
 
 #[derive(Clone)]
@@ -133,6 +136,8 @@ pub struct Encoder {
     pub(crate) pvlz_dp_rep2: Vec<u32>,
     pub(crate) pvlz_dp_rep3: Vec<u32>,
     pub(crate) pvlz_rapid_tok_wire: Vec<u8>,
+    /// Lazily allocated `PVLZ-Ultra` (`mode = 14`) encoder state (`None` unless `Ultra` is used).
+    pub(crate) ultra_enc: Option<Box<crate::ultra::UltraEncoderState>>,
 }
 
 impl Default for Encoder {
@@ -189,7 +194,13 @@ impl Encoder {
             pvlz_dp_rep2: Vec::new(),
             pvlz_dp_rep3: Vec::new(),
             pvlz_rapid_tok_wire: Vec::new(),
+            ultra_enc: None,
         }
+    }
+
+    pub(crate) fn ultra_state_mut(&mut self) -> &mut crate::ultra::UltraEncoderState {
+        self.ultra_enc
+            .get_or_insert_with(|| Box::new(crate::ultra::UltraEncoderState::new()))
     }
 
     pub(crate) fn bump_pvlz_ht_base(&mut self, span_len: usize, level: Level) -> u32 {
@@ -236,7 +247,7 @@ impl Encoder {
                     self.pvlz_row_tags.resize(262_144, 0);
                 }
             }
-            Level::High | Level::Optimal => {
+            Level::High | Level::Optimal | Level::Ultra => {
                 if self.pvlz_l1_ht.len() < 32_768 {
                     self.pvlz_l1_ht.resize(32_768, 0);
                 }
@@ -292,6 +303,8 @@ pub struct Decoder {
     pub(crate) pvlz_iso_trees: Box<[Option<PivcoTree>; 3]>,
     pub(crate) pvlz_iso_nib_trees: Box<[Option<PivcoTree>; 2]>,
     pub(crate) byte_dec: ByteDecoder,
+    /// Lazily allocated `PVLZ-Ultra` (`mode = 14`) decoder state (`None` unless `Ultra` is decoded).
+    pub(crate) ultra_dec: Option<Box<crate::ultra::UltraDecoderState>>,
 }
 
 impl Decoder {
