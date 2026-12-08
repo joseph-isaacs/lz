@@ -115,3 +115,115 @@ fn prop_prefilters_roundtrip() {
     .settings(hegel_settings())
     .run();
 }
+
+#[test]
+fn prop_transform_split_execute_and_corrupt_streams() {
+    use lz::transform::{
+        LzStreamsBuf, LzStreamsRef, MatchMode, StreamData, StreamKind, execute, execute_with,
+        split_into,
+    };
+
+    let modes = [MatchMode::Fast, MatchMode::Balanced, MatchMode::Optimal];
+    Hegel::new(|tc: TestCase| {
+        let input = tc.draw(gs::binary().max_size(16_384));
+        let mode = modes[tc.draw(
+            gs::integers::<usize>()
+                .min_value(0)
+                .max_value(modes.len() - 1),
+        )];
+        let mut buf = LzStreamsBuf::new();
+        split_into(&input, mode, &mut buf);
+        assert_eq!(buf.decoded_len(), input.len());
+
+        let mut out = vec![0u8; input.len()];
+        execute(buf.as_ref(), &mut out).expect("transform::execute must succeed");
+        assert_eq!(out, input);
+
+        // Hybrid zero-copy + pivco decode
+        let lit_len = buf.literals().len();
+        let num_seqs = buf.num_seqs();
+        let lit_wire =
+            pivco::compress_bytes(buf.literals(), pivco::ByteOptions::pha()).expect("lit pha");
+        let tok_wire =
+            pivco::compress_bytes(buf.tokens(), pivco::ByteOptions::ph()).expect("tok ph");
+        let hi_wire =
+            pivco::compress_bytes(buf.offsets_hi(), pivco::ByteOptions::ph()).expect("hi ph");
+        let mut scratch = LzStreamsBuf::new();
+        let mut out_hybrid = vec![0u8; input.len()];
+        execute_with(
+            num_seqs,
+            &mut scratch,
+            &mut out_hybrid,
+            |kind, dst| match kind {
+                StreamKind::Literals => {
+                    dst.resize(lit_len, 0);
+                    Ok(StreamData::Decoded(pivco::decompress_bytes_into(
+                        &lit_wire, dst,
+                    )?))
+                }
+                StreamKind::Tokens => {
+                    dst.resize(num_seqs, 0);
+                    Ok(StreamData::Decoded(pivco::decompress_bytes_into(
+                        &tok_wire, dst,
+                    )?))
+                }
+                StreamKind::OffsetsLo => Ok(StreamData::Borrowed(buf.offsets_lo())),
+                StreamKind::OffsetsHi => {
+                    dst.resize(num_seqs, 0);
+                    Ok(StreamData::Decoded(pivco::decompress_bytes_into(
+                        &hi_wire, dst,
+                    )?))
+                }
+                StreamKind::ExtraLit => Ok(StreamData::Borrowed(buf.extra_lit())),
+                StreamKind::ExtraMl => Ok(StreamData::Borrowed(buf.extra_ml())),
+            },
+        )
+        .expect("transform::execute_with must succeed");
+        assert_eq!(out_hybrid, input);
+
+        // Corrupt arbitrary LzStreamsRef must never panic or UB
+        let c_seqs = tc.draw(gs::integers::<usize>().min_value(0).max_value(32));
+        let c_lits = tc.draw(gs::binary().max_size(128));
+        let c_toks = tc.draw(gs::binary().min_size(c_seqs).max_size(c_seqs));
+        let c_lo = tc.draw(gs::binary().min_size(c_seqs).max_size(c_seqs));
+        let c_hi = tc.draw(gs::binary().min_size(c_seqs).max_size(c_seqs));
+        let c_elit = tc.draw(gs::binary().max_size(32));
+        let c_eml = tc.draw(gs::binary().max_size(32));
+        let mut c_dst = vec![0u8; tc.draw(gs::integers::<usize>().min_value(0).max_value(256))];
+        let _ = execute(
+            LzStreamsRef {
+                literals: &c_lits,
+                tokens: &c_toks,
+                offsets_lo: &c_lo,
+                offsets_hi: &c_hi,
+                extra_lit: &c_elit,
+                extra_ml: &c_eml,
+                num_seqs: c_seqs,
+            },
+            &mut c_dst,
+        );
+    })
+    .settings(hegel_settings())
+    .run();
+}
+
+#[test]
+fn transform_crosses_64k_unchecked_offset_boundary() {
+    use lz::transform::{LzStreamsBuf, MatchMode, execute, split_into};
+
+    let mut input = Vec::with_capacity(80_000);
+    for i in 0u32..2_000 {
+        input.extend_from_slice(
+            format!("{{\"seq\":{i},\"tag\":\"alpha_{}\",\"ok\":true}}\n", i % 19).as_bytes(),
+        );
+    }
+    assert!(input.len() > 65_536);
+
+    let mut buf = LzStreamsBuf::new();
+    for mode in [MatchMode::Fast, MatchMode::Balanced, MatchMode::Optimal] {
+        split_into(&input, mode, &mut buf);
+        let mut out = vec![0u8; input.len()];
+        execute(buf.as_ref(), &mut out).expect("execute > 64 KiB must succeed");
+        assert_eq!(out, input);
+    }
+}
