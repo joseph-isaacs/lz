@@ -21,9 +21,13 @@
 //! ```
 
 pub mod error;
+pub mod prefilter;
+#[allow(dead_code)]
+pub(crate) mod simd;
 
 pub use error::Error;
 pub use error::Result;
+pub use prefilter::Prefilter;
 
 use error::{lz_ensure, lz_ensure_eq, lz_err};
 
