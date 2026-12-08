@@ -941,7 +941,7 @@ pub(crate) fn find_pvlz_sprint_seqs<const ENTROPY: bool, S: RapidSeqSink>(
             prev_match_cost = cur_cost;
         }
         if best_len >= fast_fwd_len && best_off > 0 {
-            skip_until = (i + best_len).saturating_sub(2);
+            skip_until = skip_until.max(i + best_len);
         }
     }
 
@@ -1526,8 +1526,8 @@ pub(crate) fn decode_pvlz_rapid_block(
         .and_then(|o| offs_start.checked_add(o))
         .ok_or_else(|| lz_err!("PVLZ Rapid offs overflow"))?;
     lz_ensure!(
-        num_seqs >= 1 && end_wire <= bwire.len(),
-        "Truncated PVLZ Rapid payload"
+        num_seqs >= 1 && end_wire == bwire.len(),
+        "Invalid PVLZ Rapid payload length"
     );
     lz_ensure!(
         lit_total <= block_raw_len && num_seqs <= block_raw_len,

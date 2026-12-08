@@ -866,7 +866,7 @@ pub(crate) fn decode_pvlz_stride_split_block(
         &dec.tok_buf[..n1]
     };
 
-    lz_ensure!(cur <= bwire.len(), "PVLZ mode-11 trailing overflow");
+    lz_ensure!(cur == bwire.len(), "PVLZ mode-11 trailing byte mismatch");
     merge_stride2(lane0, lane1, &mut out[out_start..out_start + block_raw_len]);
     Ok(block_raw_len)
 }

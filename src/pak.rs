@@ -301,8 +301,8 @@ pub(crate) fn decode_pvlz_turbo_pivco_block(
         .and_then(|o| seq_start.checked_add(o))
         .ok_or_else(|| lz_err!("PVLZ Turbo-PIVCO seqs overflow"))?;
     lz_ensure!(
-        num_seqs >= 1 && end_wire <= bwire.len(),
-        "Truncated PVLZ Turbo-PIVCO payload"
+        num_seqs >= 1 && end_wire == bwire.len(),
+        "Invalid PVLZ Turbo-PIVCO payload length"
     );
     lz_ensure!(
         lit_total <= block_raw_len && num_seqs <= block_raw_len,
@@ -367,8 +367,8 @@ pub(crate) fn decode_pvlz_pak_block<const MIN_M: usize, const MIN_O: usize>(
         .and_then(|o| seq_start.checked_add(o))
         .ok_or_else(|| lz_err!("PVLZ Turbo seqs overflow"))?;
     lz_ensure!(
-        num_seqs >= 1 && end_wire <= bwire.len(),
-        "Truncated PVLZ Turbo payload"
+        num_seqs >= 1 && end_wire == bwire.len(),
+        "Invalid PVLZ Turbo payload length"
     );
 
     exec_pvlz_pak_block::<MIN_M, MIN_O>(

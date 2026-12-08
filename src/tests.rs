@@ -519,3 +519,140 @@ fn pvlz_redteam_regressions_determinism_sentinel_and_bombs() {
     let mut tiny_out = [0u8; 100];
     assert!(decompress_into(&rapid_bomb, &mut dec, &mut tiny_out).is_err());
 }
+
+#[test]
+fn pvlz_ultra_checksum_and_hardening() {
+    use crate::compress_with_checksum;
+
+    let mut enc = Encoder::new();
+    let mut dec = Decoder::new();
+    let mut wire = Vec::new();
+
+    // 1. Ultra roundtrip across empty, tiny (< 64B), repetitive, and multi-block (262_145/262_146)
+    // boundaries that previously triggered bt_limit underflow or < 64B fast-loop edge cases.
+    let mut samples: Vec<Vec<u8>> =
+        vec![
+            Vec::new(),
+            b"a".to_vec(),
+            b"short ultra payload under 64 bytes with repeat repeat repeat".to_vec(),
+            b"{\"ts\":1700000000,\"msg\":\"hello world repeated phrase\"}\n"
+                .repeat(if cfg!(miri) { 8 } else { 600 }),
+        ];
+    if !cfg!(miri) {
+        let mut blk262_145 = vec![b'A'; 262_145];
+        for (i, b) in blk262_145.iter_mut().enumerate().step_by(31) {
+            *b = (i as u8).wrapping_mul(17);
+        }
+        samples.push(blk262_145);
+        let mut blk262_146 = vec![b'B'; 262_146];
+        for (i, b) in blk262_146.iter_mut().enumerate().step_by(29) {
+            *b = (i as u8).wrapping_mul(23);
+        }
+        samples.push(blk262_146);
+    }
+
+    for sample in &samples {
+        compress_with_checksum(sample, Level::Ultra, &mut enc, &mut wire)
+            .expect("ultra checksum encode");
+        assert_eq!(decompressed_len(&wire).expect("len"), sample.len());
+        let mut out = vec![0xA5u8; sample.len()];
+        let n = decompress_into(&wire, &mut dec, &mut out).expect("ultra checksum decode");
+        assert_eq!(n, sample.len());
+        assert_eq!(&out, sample);
+
+        // Corrupting the checksum trailer must fail.
+        let mut bad_cksum = wire.clone();
+        if let Some(last) = bad_cksum.last_mut() {
+            *last ^= 0x01;
+        }
+        assert!(decompress(&bad_cksum).is_err());
+
+        // Stripping the checksum flag leaves the 8-byte trailer attached and must fail.
+        let mut stripped_flag = wire.clone();
+        stripped_flag[5] &= !0x02;
+        assert!(decompress(&stripped_flag).is_err());
+
+        // Setting unknown flag bits or non-zero reserved header bytes must fail.
+        let mut bad_flags = wire.clone();
+        bad_flags[5] |= 0x80;
+        assert!(decompress(&bad_flags).is_err());
+        let mut bad_reserved = wire.clone();
+        bad_reserved[6] = 1;
+        assert!(decompress(&bad_reserved).is_err());
+    }
+
+    // 2. Empty frame with trailing garbage bytes must fail.
+    let mut empty_wire = compress(&[], Level::Fast).expect("empty encode");
+    empty_wire.push(0x00);
+    assert!(decompress(&empty_wire).is_err());
+
+    // 3. Optimal incompressible screen must NOT false-positive on duplicate 64 KiB random halves.
+    if !cfg!(miri) {
+        let mut half = vec![0u8; 65_536];
+        let mut x = 0x1234_5678_9ABC_DEF0u64;
+        for b in &mut half {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
+        }
+        let mut dup = Vec::with_capacity(131_072);
+        dup.extend_from_slice(&half);
+        dup.extend_from_slice(&half);
+        compress_with(&dup, Level::Optimal, &mut enc, &mut wire).expect("dup optimal encode");
+        assert!(
+            wire.len() < 75_000,
+            "Optimal should compress duplicate 64 KiB random halves (~65 KiB), got {} bytes",
+            wire.len()
+        );
+        assert_eq!(decompress(&wire).expect("dup decode"), dup);
+    }
+}
+
+#[test]
+fn pvlz_single_block_rejects_trailing_bytes_and_stripped_checksum_flag() {
+    use crate::compress_with_checksum;
+
+    let mut enc = Encoder::new();
+    let mut wire = Vec::new();
+    let compressible =
+        b"The quick brown fox jumps over the lazy dog. Repeat repeat repeat!\n".repeat(48);
+    let raw_small = b"tiny raw mode-0 payload".to_vec();
+
+    let all_levels = [
+        Level::Warp,
+        Level::Hyper,
+        Level::Turbo,
+        Level::Sprint,
+        Level::Rapid,
+        Level::RapidOpt,
+        Level::Fast,
+        Level::Balanced,
+        Level::High,
+        Level::Optimal,
+        Level::Ultra,
+    ];
+
+    for payload in [&compressible, &raw_small] {
+        for level in all_levels {
+            // Single-block frame with trailing garbage byte must fail.
+            compress_with(payload, level, &mut enc, &mut wire).expect("encode");
+            assert_eq!(wire[5] & 0x01, 0, "expected single-block frame");
+            let mut trailing = wire.clone();
+            trailing.push(0xAB);
+            assert!(
+                decompress(&trailing).is_err(),
+                "single-block {level:?} must reject trailing byte"
+            );
+
+            // Single-block frame with checksum flag stripped off (leaving 8-byte trailer) must fail.
+            compress_with_checksum(payload, level, &mut enc, &mut wire).expect("encode checksum");
+            let mut stripped = wire.clone();
+            stripped[5] &= !0x02;
+            assert!(
+                decompress(&stripped).is_err(),
+                "single-block {level:?} must reject stripped checksum flag"
+            );
+        }
+    }
+}
