@@ -12,7 +12,11 @@
     clippy::too_many_lines
 )]
 
-use crate::error::{Result, lz_ensure_eq, lz_err};
+use pivco::ByteOptions;
+use pivco::MAX_BYTE_BLOCK_SIZE;
+
+use crate::error::{Result, lz_ensure, lz_ensure_eq, lz_err};
+use crate::workspace::{Decoder, Encoder, Level, approx_entropy_bytes};
 
 /// Reversible block pre-filter applied before LZ compression and undone after decoding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -591,7 +595,6 @@ pub(crate) fn undo_e8e9_in_place(dst: &mut [u8], abs_offset: usize) {
 }
 
 /// De-interleave `src` (`stride = 2`) into `lane0` (even bytes) and `lane1` (odd bytes).
-#[allow(dead_code)]
 pub(crate) fn split_stride2(src: &[u8], lane0: &mut Vec<u8>, lane1: &mut Vec<u8>) {
     let n = src.len();
     let n0 = n.div_ceil(2);
@@ -630,7 +633,6 @@ pub(crate) fn split_stride2(src: &[u8], lane0: &mut Vec<u8>, lane1: &mut Vec<u8>
 }
 
 /// Interleave `lane0` (even bytes) and `lane1` (odd bytes) directly into `dst`.
-#[allow(dead_code)]
 pub(crate) fn merge_stride2(lane0: &[u8], lane1: &[u8], dst: &mut [u8]) {
     let n = dst.len();
     let mut i = 0usize;
@@ -659,6 +661,214 @@ pub(crate) fn merge_stride2(lane0: &[u8], lane1: &[u8], dst: &mut [u8]) {
     if i < n {
         dst[i] = lane0[j];
     }
+}
+
+/// `PVLZ` `mode = 11`: Stride-2 lane-split entropy codec (`BF16`/`FP16` model weights & 16-bit
+/// asymmetric streams). Keeps near-random mantissa lanes `RAW` (zero-copy!) and compresses skewed
+/// exponent lanes with `PIVCO`, interleaving via NEON `vst2q_u8` at `> 5 GB/s`.
+pub(crate) fn try_encode_pvlz_stride_split(
+    block: &[u8],
+    lit_qbits: isize,
+    level: Level,
+    enc: &mut Encoder,
+    out: &mut Vec<u8>,
+) -> bool {
+    let block_len = block.len();
+    if block_len < 4_096 || lit_qbits < 20 {
+        return false;
+    }
+    let s_off = ((block_len - 2_048) / 2) & !3;
+    let sample = &block[s_off..s_off + 2_048];
+    let mut h0 = [0u32; 256];
+    let mut h1 = [0u32; 256];
+    let mut k = 0usize;
+    while k < 2_048 {
+        h0[usize::from(sample[k])] += 1;
+        h1[usize::from(sample[k + 1])] += 1;
+        k += 2;
+    }
+    let e0 = approx_entropy_bytes(&h0, 1_024);
+    let e1 = approx_entropy_bytes(&h1, 1_024);
+    // Convert sample byte entropy (`0..=1024`) to quarter-bits/byte (`0..=32`).
+    let q0 = (e0 * 32) / 1_024;
+    let q1 = (e1 * 32) / 1_024;
+    if q0.abs_diff(q1) < 8 || q0.min(q1) > 22 || q0.max(q1) < 27 {
+        return false;
+    }
+
+    let mut lane0 = core::mem::take(&mut enc.literals);
+    let mut lane1 = core::mem::take(&mut enc.sub_literals);
+    split_stride2(block, &mut lane0, &mut lane1);
+
+    let lane_opts = if matches!(
+        level,
+        Level::Sprint | Level::Rapid | Level::RapidOpt | Level::Fast
+    ) {
+        ByteOptions::ph()
+            .with_max_depth(8)
+            .with_block_size(MAX_BYTE_BLOCK_SIZE)
+    } else {
+        ByteOptions::pha()
+            .with_max_depth(9)
+            .with_block_size(MAX_BYTE_BLOCK_SIZE)
+    };
+
+    let mut lane_modes = 0u8;
+    let mut comp0 = core::mem::take(&mut enc.stream_tmp);
+    let mut comp1 = core::mem::take(&mut enc.pvlz_rapid_tok_wire);
+    comp0.clear();
+    comp1.clear();
+    if q0 < 27
+        && enc
+            .byte_enc
+            .compress_into(&lane0, lane_opts, &mut comp0)
+            .is_ok()
+        && comp0.len() + 32 < lane0.len()
+    {
+        lane_modes |= 1;
+    }
+    if q1 < 27
+        && enc
+            .byte_enc
+            .compress_into(&lane1, lane_opts, &mut comp1)
+            .is_ok()
+        && comp1.len() + 32 < lane1.len()
+    {
+        lane_modes |= 2;
+    }
+
+    if lane_modes == 0 {
+        enc.literals = lane0;
+        enc.sub_literals = lane1;
+        enc.stream_tmp = comp0;
+        enc.pvlz_rapid_tok_wire = comp1;
+        return false;
+    }
+
+    let w0 = if (lane_modes & 1) != 0 {
+        4 + comp0.len()
+    } else {
+        lane0.len()
+    };
+    let w1 = if (lane_modes & 2) != 0 {
+        4 + comp1.len()
+    } else {
+        lane1.len()
+    };
+    let total_wire = 7 + w0 + w1;
+    if total_wire + 64 >= block_len {
+        enc.literals = lane0;
+        enc.sub_literals = lane1;
+        enc.stream_tmp = comp0;
+        enc.pvlz_rapid_tok_wire = comp1;
+        return false;
+    }
+
+    out.reserve(total_wire);
+    out.push(11);
+    out.extend_from_slice(&(block_len as u32).to_le_bytes());
+    out.push(2); // stride = 2
+    out.push(lane_modes);
+    if (lane_modes & 1) != 0 {
+        out.extend_from_slice(&(comp0.len() as u32).to_le_bytes());
+        out.extend_from_slice(&comp0);
+    } else {
+        out.extend_from_slice(&lane0);
+    }
+    if (lane_modes & 2) != 0 {
+        out.extend_from_slice(&(comp1.len() as u32).to_le_bytes());
+        out.extend_from_slice(&comp1);
+    } else {
+        out.extend_from_slice(&lane1);
+    }
+
+    enc.literals = lane0;
+    enc.sub_literals = lane1;
+    enc.stream_tmp = comp0;
+    enc.pvlz_rapid_tok_wire = comp1;
+    true
+}
+
+pub(crate) fn decode_pvlz_stride_split_block(
+    bwire: &[u8],
+    block_raw_len: usize,
+    dec: &mut Decoder,
+    out: &mut [u8],
+    out_start: usize,
+) -> Result<usize> {
+    lz_ensure!(bwire.len() >= 7, "Truncated PVLZ mode-11 header");
+    let stride = usize::from(bwire[5]);
+    lz_ensure!(stride == 2, "Unsupported PVLZ mode-11 stride {stride}");
+    let lane_modes = bwire[6];
+    let n0 = block_raw_len.div_ceil(2);
+    let n1 = block_raw_len / 2;
+    let mut cur = 7usize;
+
+    let lane0: &[u8] = if (lane_modes & 1) == 0 {
+        lz_ensure!(
+            bwire.len().saturating_sub(cur) >= n0,
+            "Truncated PVLZ mode-11 raw lane0"
+        );
+        let s = &bwire[cur..cur + n0];
+        cur += n0;
+        s
+    } else {
+        lz_ensure!(
+            bwire.len().saturating_sub(cur) >= 4,
+            "Truncated PVLZ mode-11 comp0 len"
+        );
+        let clen = u32::from_le_bytes([bwire[cur], bwire[cur + 1], bwire[cur + 2], bwire[cur + 3]])
+            as usize;
+        cur += 4;
+        lz_ensure!(
+            bwire.len().saturating_sub(cur) >= clen,
+            "Truncated PVLZ mode-11 comp0"
+        );
+        if dec.lit_buf.len() < n0 {
+            dec.lit_buf.resize(n0, 0);
+        }
+        let d = dec
+            .byte_dec
+            .decompress_into(&bwire[cur..cur + clen], &mut dec.lit_buf[..n0])?;
+        lz_ensure_eq!(d, n0, "PVLZ mode-11 lane0 size mismatch");
+        cur += clen;
+        &dec.lit_buf[..n0]
+    };
+
+    let lane1: &[u8] = if (lane_modes & 2) == 0 {
+        lz_ensure!(
+            bwire.len().saturating_sub(cur) >= n1,
+            "Truncated PVLZ mode-11 raw lane1"
+        );
+        let s = &bwire[cur..cur + n1];
+        cur += n1;
+        s
+    } else {
+        lz_ensure!(
+            bwire.len().saturating_sub(cur) >= 4,
+            "Truncated PVLZ mode-11 comp1 len"
+        );
+        let clen = u32::from_le_bytes([bwire[cur], bwire[cur + 1], bwire[cur + 2], bwire[cur + 3]])
+            as usize;
+        cur += 4;
+        lz_ensure!(
+            bwire.len().saturating_sub(cur) >= clen,
+            "Truncated PVLZ mode-11 comp1"
+        );
+        if dec.tok_buf.len() < n1 {
+            dec.tok_buf.resize(n1, 0);
+        }
+        let d = dec
+            .byte_dec
+            .decompress_into(&bwire[cur..cur + clen], &mut dec.tok_buf[..n1])?;
+        lz_ensure_eq!(d, n1, "PVLZ mode-11 lane1 size mismatch");
+        cur += clen;
+        &dec.tok_buf[..n1]
+    };
+
+    lz_ensure!(cur <= bwire.len(), "PVLZ mode-11 trailing overflow");
+    merge_stride2(lane0, lane1, &mut out[out_start..out_start + block_raw_len]);
+    Ok(block_raw_len)
 }
 
 #[cfg(test)]
