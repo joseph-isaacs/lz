@@ -22,12 +22,20 @@
 
 pub mod error;
 pub mod prefilter;
+mod rapid;
 #[allow(dead_code)]
 pub(crate) mod simd;
+pub mod transform;
 
 pub use error::Error;
 pub use error::Result;
 pub use prefilter::Prefilter;
+
+/// Minimum LZ match length in bytes.
+pub const MIN_MATCH: usize = 4;
+
+/// Trailing scratch/output slack required by SIMD wildcopy loops.
+pub(crate) const WILDCOPY_SLACK: usize = 64;
 
 use error::{lz_ensure, lz_ensure_eq, lz_err};
 
