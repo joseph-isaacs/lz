@@ -4,7 +4,7 @@ default-members = [".", "lz-bench"]
 
 [package]
 name = "lz"
-version = "0.1.0-unstable.1"
+version = "0.1.0-unstable.2"
 description = "High-performance LZ77, PVLZ, columnar LZ, and 4 KiB random-access RLZ compression backed by PIVCO-Huffman"
 license = "Apache-2.0"
 repository = "https://github.com/joseph-isaacs/lz"

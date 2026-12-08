@@ -171,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "lz"
-version = "0.1.0-unstable.1"
+version = "0.1.0-unstable.2"
 dependencies = [
  "hegeltest",
  "pivco",
