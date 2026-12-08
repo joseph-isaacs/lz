@@ -20,8 +20,19 @@ fn hegel_settings() -> hegel::Settings {
 }
 
 #[test]
-fn prop_identity_roundtrip() {
-    let levels = [Level::Fast, Level::Balanced, Level::High, Level::Optimal];
+fn prop_pvlz_roundtrip_all_levels() {
+    let levels = [
+        Level::Warp,
+        Level::Hyper,
+        Level::Turbo,
+        Level::Sprint,
+        Level::Rapid,
+        Level::RapidOpt,
+        Level::Fast,
+        Level::Balanced,
+        Level::High,
+        Level::Optimal,
+    ];
 
     Hegel::new(|tc: TestCase| {
         let input = tc.draw(gs::binary().max_size(16_384));
@@ -52,15 +63,32 @@ fn prop_identity_roundtrip() {
 
 #[test]
 fn prop_malformed_inputs_never_panic() {
-    let seed = compress(
-        b"The quick brown fox jumps over the lazy dog.\n",
+    let levels = [
+        Level::Warp,
+        Level::Hyper,
+        Level::Turbo,
+        Level::Sprint,
+        Level::Rapid,
+        Level::RapidOpt,
+        Level::Fast,
         Level::Balanced,
-    )
-    .expect("seed compress");
+        Level::High,
+        Level::Optimal,
+    ];
+    let payload = b"The quick brown fox jumps over the lazy dog.\n".repeat(64);
+    let seeds: Vec<Vec<u8>> = levels
+        .iter()
+        .map(|&lvl| compress(&payload, lvl).expect("seed compress"))
+        .collect();
 
     Hegel::new(|tc: TestCase| {
         let wire = if tc.draw(gs::booleans()) {
-            let mut v = seed.clone();
+            let idx = tc.draw(
+                gs::integers::<usize>()
+                    .min_value(0)
+                    .max_value(seeds.len() - 1),
+            );
+            let mut v = seeds[idx].clone();
             let flips = tc.draw(gs::integers::<usize>().min_value(1).max_value(6));
             for _ in 0..flips {
                 let pos = tc.draw(gs::integers::<usize>().min_value(0).max_value(v.len() - 1));

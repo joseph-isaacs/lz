@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Stateless 64 KiB `u16`-offset LZ77 matchfinders and SIMD sequence executor.
+//! Stateless `64 KiB` `u16`-offset modes (`Rapid`, `Sprint`, `RapidOpt` — `mode = 10`).
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -16,13 +16,21 @@
     clippy::unnecessary_cast
 )]
 
+use pivco::ByteOptions;
+use pivco::MAX_BYTE_BLOCK_SIZE;
+
 use crate::MIN_MATCH;
+use crate::WILDCOPY_SLACK;
 use crate::error::Result;
 use crate::error::lz_ensure;
+use crate::error::lz_ensure_eq;
 use crate::error::lz_err;
+use crate::matchfinder::PvlzPriceModel;
 use crate::prefilter::estimate_lit_quarter_bits;
 use crate::simd::common_prefix_len_fast;
+use crate::simd::copy_padded_to_out;
 use crate::simd::copy_pak_overlap_cold;
+use crate::simd::copy_window_match;
 use crate::simd::copy_window_match_overlap_cold;
 use crate::simd::copy16_neon;
 use crate::simd::copy32_neon;
@@ -30,9 +38,18 @@ use crate::simd::match_row_tags16;
 use crate::simd::read_u64_le_ptr;
 use crate::simd::wildcopy_step16;
 use crate::simd::wildcopy_step32_cold;
+use crate::stage_prof::sp_add;
+use crate::stage_prof::sp_now;
+use crate::workspace::Decoder;
+use crate::workspace::Encoder;
 
 /// Maximum literal or match length representable in a single rapid sequence (`< u32::MAX`).
 pub(crate) const MAX_RAPID_LEN: usize = 0x7FFF_FFFF;
+
+// ============================================================================
+// PVLZ-Rapid (`mode = 10`): Stateless `64 KiB` `u16` Offsets, Zero `rep[0..3]`,
+// Zero `raw_bits`, 2-Way Lazy Matchfinder + `PIVCO-PH(d7)` Literals & Tokens
+// ============================================================================
 
 #[inline(always)]
 pub(crate) fn push_rapid_len_overflow(rem: usize, extra_len: &mut Vec<u8>) {
@@ -91,6 +108,115 @@ pub(crate) trait RapidSeqSink {
     unsafe fn finish(&mut self, tail_src: *const u8, tail_len: usize) -> (usize, usize);
 }
 
+struct PackedRapidSink<'a> {
+    literals: &'a mut Vec<u8>,
+    seq_tok_buf: &'a mut Vec<u8>,
+    raw_bits_buf: &'a mut Vec<u8>,
+    extra_len_buf: &'a mut Vec<u8>,
+    lit_base: *mut u8,
+    tok_base: *mut u8,
+    lit_p: *mut u8,
+    tok_p: *mut u8,
+    offs_p: *mut [u8; 2],
+}
+
+impl<'a> PackedRapidSink<'a> {
+    #[inline(always)]
+    fn new(
+        literals: &'a mut Vec<u8>,
+        seq_tok_buf: &'a mut Vec<u8>,
+        raw_bits_buf: &'a mut Vec<u8>,
+        extra_len_buf: &'a mut Vec<u8>,
+    ) -> Self {
+        Self {
+            literals,
+            seq_tok_buf,
+            raw_bits_buf,
+            extra_len_buf,
+            lit_base: core::ptr::null_mut(),
+            tok_base: core::ptr::null_mut(),
+            lit_p: core::ptr::null_mut(),
+            tok_p: core::ptr::null_mut(),
+            offs_p: core::ptr::null_mut(),
+        }
+    }
+}
+
+impl RapidSeqSink for PackedRapidSink<'_> {
+    #[inline(always)]
+    fn reserve_for_block(&mut self, block_len: usize, max_seqs: usize) {
+        self.literals.clear();
+        self.literals.reserve(block_len + WILDCOPY_SLACK + 32);
+        self.seq_tok_buf.clear();
+        self.seq_tok_buf.reserve(max_seqs);
+        self.raw_bits_buf.clear();
+        self.raw_bits_buf.reserve(max_seqs * 2);
+        self.extra_len_buf.clear();
+        self.lit_base = self.literals.as_mut_ptr();
+        self.tok_base = self.seq_tok_buf.as_mut_ptr();
+        self.lit_p = self.lit_base;
+        self.tok_p = self.tok_base;
+        self.offs_p = self.raw_bits_buf.as_mut_ptr().cast::<[u8; 2]>();
+    }
+
+    #[inline(always)]
+    unsafe fn push_seq(
+        &mut self,
+        lit_src: *const u8,
+        ll: usize,
+        ml_m4: usize,
+        off_m1: u16,
+        slice_rem: usize,
+    ) {
+        unsafe {
+            if ll > 0 {
+                if ll <= 16 && slice_rem >= 16 {
+                    self.lit_p
+                        .cast::<u128>()
+                        .write_unaligned(lit_src.cast::<u128>().read_unaligned());
+                } else {
+                    core::ptr::copy_nonoverlapping(lit_src, self.lit_p, ll);
+                }
+                self.lit_p = self.lit_p.add(ll);
+            }
+            let ll4 = if ll < 15 {
+                ll as u8
+            } else {
+                push_rapid_len_overflow(ll - 15, self.extra_len_buf);
+                15
+            };
+            let ml4 = if ml_m4 < 15 {
+                ml_m4 as u8
+            } else {
+                push_rapid_len_overflow(ml_m4 - 15, self.extra_len_buf);
+                15
+            };
+            *self.tok_p = (ll4 << 4) | ml4;
+            self.tok_p = self.tok_p.add(1);
+            self.offs_p.write(off_m1.to_le_bytes());
+            self.offs_p = self.offs_p.add(1);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn finish(&mut self, tail_src: *const u8, tail_len: usize) -> (usize, usize) {
+        unsafe {
+            let num_seqs = self.tok_p.offset_from(self.tok_base) as usize;
+            let mut lit_total = self.lit_p.offset_from(self.lit_base) as usize;
+            if tail_len > 0 {
+                core::ptr::copy_nonoverlapping(tail_src, self.lit_p, tail_len);
+                lit_total += tail_len;
+            }
+            self.literals.set_len(lit_total);
+            self.seq_tok_buf.set_len(num_seqs);
+            self.raw_bits_buf.set_len(num_seqs * 2);
+            (num_seqs, lit_total)
+        }
+    }
+}
+
+/// Stateless `64 KiB` 2-way `4B` hash + 1-step lazy matchfinder shared by `Rapid` and
+/// `transform::MatchMode::Fast`.
 pub(crate) fn find_pvlz_rapid_seqs<const ENTROPY: bool, S: RapidSeqSink>(
     slice: &[u8],
     b_start: usize,
@@ -211,6 +337,144 @@ pub(crate) fn find_pvlz_rapid_seqs<const ENTROPY: bool, S: RapidSeqSink>(
     unsafe { sink.finish(base_ptr.add(anchor), b_end - anchor) }
 }
 
+pub(crate) fn encode_pvlz_rapid_block<const ENTROPY: bool>(
+    slice: &[u8],
+    b_start: usize,
+    b_end: usize,
+    lit_qbits: isize,
+    ht_base: u32,
+    enc: &mut Encoder,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let block = &slice[b_start..b_end];
+    let block_len = block.len();
+    if block_len < 64 {
+        out.push(0);
+        out.extend_from_slice(&(block_len as u32).to_le_bytes());
+        out.extend_from_slice(block);
+        return Ok(());
+    }
+
+    let mut sht_vec = core::mem::take(&mut enc.pvlz_short_ht);
+    let tlz = sp_now!();
+    let (num_seqs, lit_total) = {
+        let mut sink = PackedRapidSink::new(
+            &mut enc.literals,
+            &mut enc.seq_tok_buf,
+            &mut enc.raw_bits_buf,
+            &mut enc.extra_len_buf,
+        );
+        find_pvlz_rapid_seqs::<ENTROPY, _>(slice, b_start, b_end, ht_base, &mut sht_vec, &mut sink)
+    };
+    enc.pvlz_short_ht = sht_vec;
+    sp_add!(ENC_LZ, tlz);
+
+    let mut lit_mode = 0u8;
+    let mut tok_mode = 0u8;
+    let mut tok_wire = core::mem::take(&mut enc.pvlz_rapid_tok_wire);
+    tok_wire.clear();
+
+    let t_el = sp_now!();
+    if ENTROPY {
+        let ph7 = ByteOptions::ph()
+            .with_max_depth(7)
+            .with_block_size(MAX_BYTE_BLOCK_SIZE);
+        if lit_total >= 512 && estimate_lit_quarter_bits(&enc.literals) <= 27 {
+            enc.stream_tmp.clear();
+            if enc
+                .byte_enc
+                .compress_into(&enc.literals, ph7, &mut enc.stream_tmp)
+                .is_ok()
+                && enc.stream_tmp.len() + 32 < lit_total
+            {
+                lit_mode = 1;
+            }
+        }
+        sp_add!(ENC_ENT_LIT, t_el);
+        let t_et = sp_now!();
+        if num_seqs >= 512
+            && estimate_lit_quarter_bits(&enc.seq_tok_buf) <= 27
+            && enc
+                .byte_enc
+                .compress_into(&enc.seq_tok_buf, ph7, &mut tok_wire)
+                .is_ok()
+            && tok_wire.len() + 32 < num_seqs
+        {
+            tok_mode = 1;
+        }
+        sp_add!(ENC_ENT_TOK, t_et);
+    } else {
+        sp_add!(ENC_ENT_LIT, t_el);
+    }
+    let lit_wire_len = if lit_mode == 1 {
+        enc.stream_tmp.len()
+    } else {
+        lit_total
+    };
+    let tok_wire_len = if tok_mode == 1 {
+        tok_wire.len()
+    } else {
+        num_seqs
+    };
+
+    let rapid_wire_len = 27 + lit_wire_len + tok_wire_len + enc.extra_len_buf.len() + num_seqs * 2;
+    if ENTROPY {
+        let ph7 = ByteOptions::ph()
+            .with_max_depth(7)
+            .with_block_size(MAX_BYTE_BLOCK_SIZE);
+        let raw_est_bytes = (block_len * (lit_qbits.clamp(4, 32) as usize)) >> 5;
+        if lit_qbits <= 26 && 24 + raw_est_bytes < rapid_wire_len {
+            let mut pure_tmp = Vec::new();
+            enc.byte_enc.compress_into(block, ph7, &mut pure_tmp)?;
+            if 9 + pure_tmp.len() < rapid_wire_len && 9 + pure_tmp.len() < 5 + block_len {
+                enc.pvlz_rapid_tok_wire = tok_wire;
+                out.push(1);
+                out.extend_from_slice(&(block_len as u32).to_le_bytes());
+                out.extend_from_slice(&(pure_tmp.len() as u32).to_le_bytes());
+                out.extend_from_slice(&pure_tmp);
+                return Ok(());
+            }
+        }
+    }
+
+    let min_save = if ENTROPY { 8 } else { (block_len >> 6) + 64 };
+    if num_seqs == 0 || rapid_wire_len + min_save >= block_len {
+        enc.pvlz_rapid_tok_wire = tok_wire;
+        out.push(0);
+        out.extend_from_slice(&(block_len as u32).to_le_bytes());
+        out.extend_from_slice(block);
+        return Ok(());
+    }
+
+    out.reserve(rapid_wire_len);
+    out.push(10);
+    out.extend_from_slice(&(block_len as u32).to_le_bytes());
+    out.extend_from_slice(&(num_seqs as u32).to_le_bytes());
+    out.extend_from_slice(&(lit_total as u32).to_le_bytes());
+    out.extend_from_slice(&(enc.extra_len_buf.len() as u32).to_le_bytes());
+    out.push(lit_mode);
+    out.extend_from_slice(&(lit_wire_len as u32).to_le_bytes());
+    if lit_mode == 1 {
+        out.extend_from_slice(&enc.stream_tmp);
+    } else {
+        out.extend_from_slice(&enc.literals);
+    }
+    out.push(tok_mode);
+    out.extend_from_slice(&(tok_wire_len as u32).to_le_bytes());
+    if tok_mode == 1 {
+        out.extend_from_slice(&tok_wire);
+    } else {
+        out.extend_from_slice(&enc.seq_tok_buf);
+    }
+    out.extend_from_slice(&enc.extra_len_buf);
+    out.extend_from_slice(&enc.raw_bits_buf);
+    enc.pvlz_rapid_tok_wire = tok_wire;
+    Ok(())
+}
+
+/// NEON 4-wide piecewise-constant DP relaxation (`m in m_lo..=m_hi`, constant cost `nc`,
+/// `dp_pick[i + m] = (m << 16) | off_m1`). Modeled on `zxc_opt_dp_update_const_cost`.
+#[inline(always)]
 pub(crate) fn relax_sprint_const_span(
     dp_cost: &mut [u32],
     dp_pick: &mut [u32],
@@ -727,6 +991,172 @@ pub(crate) fn find_pvlz_sprint_seqs<const ENTROPY: bool, S: RapidSeqSink>(
 /// zero serial pointer chasing!), 4-byte end-gate, repeat-offset seed, dominated-position pruning,
 /// and full-span NEON piecewise-constant arrival-state DP so decode jumps directly into the
 /// 4x-batched `exec_pvlz_rapid_fast` kernel.
+#[expect(clippy::too_many_lines)]
+pub(crate) fn encode_pvlz_sprint_block<const ENTROPY: bool>(
+    slice: &[u8],
+    b_start: usize,
+    b_end: usize,
+    lit_qbits: isize,
+    ht_base: u32,
+    enc: &mut Encoder,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let block = &slice[b_start..b_end];
+    let block_len = block.len();
+    if block_len < 64 {
+        out.push(0);
+        out.extend_from_slice(&(block_len as u32).to_le_bytes());
+        out.extend_from_slice(block);
+        return Ok(());
+    }
+
+    let price = ENTROPY.then(|| PvlzPriceModel::build(slice, b_start, b_end, lit_qbits, enc));
+    let tlz = sp_now!();
+    let mut r_tags = core::mem::take(&mut enc.pvlz_row_tags);
+    let mut r_head = core::mem::take(&mut enc.pvlz_row_head);
+    let mut r_pos = core::mem::take(&mut enc.pvlz_row_pos);
+    let mut dp_cost = core::mem::take(&mut enc.raw_ll);
+    let mut dp_pick = core::mem::take(&mut enc.raw_ml);
+    let mut match_pos_buf = core::mem::take(&mut enc.raw_off);
+
+    let res = {
+        let mut sink = PackedRapidSink::new(
+            &mut enc.literals,
+            &mut enc.seq_tok_buf,
+            &mut enc.raw_bits_buf,
+            &mut enc.extra_len_buf,
+        );
+        find_pvlz_sprint_seqs::<ENTROPY, _>(
+            slice,
+            b_start,
+            b_end,
+            lit_qbits,
+            price.as_ref().map(|p| &p.lit_tab),
+            ht_base,
+            &mut r_tags,
+            &mut r_head,
+            &mut r_pos,
+            &mut dp_cost,
+            &mut dp_pick,
+            &mut match_pos_buf,
+            &mut sink,
+        )
+    };
+    enc.pvlz_row_tags = r_tags;
+    enc.pvlz_row_head = r_head;
+    enc.pvlz_row_pos = r_pos;
+    enc.raw_ll = dp_cost;
+    enc.raw_ml = dp_pick;
+    enc.raw_off = match_pos_buf;
+    sp_add!(ENC_LZ, tlz);
+
+    let Some((num_seqs, lit_total)) = res else {
+        out.push(0);
+        out.extend_from_slice(&(block_len as u32).to_le_bytes());
+        out.extend_from_slice(block);
+        return Ok(());
+    };
+    let ph_lit = ByteOptions::ph()
+        .with_max_depth(if lit_total >= 4096 { 10 } else { 9 })
+        .with_block_size(MAX_BYTE_BLOCK_SIZE);
+    let ph_tok = ByteOptions::ph()
+        .with_max_depth(if num_seqs >= 4096 { 10 } else { 9 })
+        .with_block_size(MAX_BYTE_BLOCK_SIZE);
+
+    let t_el = sp_now!();
+    let mut lit_mode = 0u8;
+    if ENTROPY && lit_total >= 512 && estimate_lit_quarter_bits(&enc.literals) <= 28 {
+        enc.stream_tmp.clear();
+        if enc
+            .byte_enc
+            .compress_into(&enc.literals, ph_lit, &mut enc.stream_tmp)
+            .is_ok()
+            && enc.stream_tmp.len() + 32 < lit_total
+        {
+            lit_mode = 1;
+        }
+    }
+    sp_add!(ENC_ENT_LIT, t_el);
+    let lit_wire_len = if lit_mode == 1 {
+        enc.stream_tmp.len()
+    } else {
+        lit_total
+    };
+
+    let t_et = sp_now!();
+    let mut tok_mode = 0u8;
+    let mut tok_wire = core::mem::take(&mut enc.pvlz_rapid_tok_wire);
+    tok_wire.clear();
+    if ENTROPY
+        && num_seqs >= 512
+        && estimate_lit_quarter_bits(&enc.seq_tok_buf) <= 28
+        && enc
+            .byte_enc
+            .compress_into(&enc.seq_tok_buf, ph_tok, &mut tok_wire)
+            .is_ok()
+        && tok_wire.len() + 32 < num_seqs
+    {
+        tok_mode = 1;
+    }
+    sp_add!(ENC_ENT_TOK, t_et);
+    let tok_wire_len = if tok_mode == 1 {
+        tok_wire.len()
+    } else {
+        num_seqs
+    };
+
+    let sprint_wire_len = 27 + lit_wire_len + tok_wire_len + enc.extra_len_buf.len() + num_seqs * 2;
+
+    // Small-alphabet fallback (e.g. 4-symbol DNA) -> `PurePivco` (`mode = 1`, `~6 GB/s` dec).
+    let raw_est_bytes = (block_len * (lit_qbits.clamp(4, 32) as usize)) >> 5;
+    if lit_qbits <= 26 && 24 + raw_est_bytes < sprint_wire_len {
+        let mut pure_tmp = Vec::new();
+        enc.byte_enc.compress_into(block, ph_lit, &mut pure_tmp)?;
+        if 9 + pure_tmp.len() < sprint_wire_len && 9 + pure_tmp.len() < 5 + block_len {
+            enc.pvlz_rapid_tok_wire = tok_wire;
+            out.push(1);
+            out.extend_from_slice(&(block_len as u32).to_le_bytes());
+            out.extend_from_slice(&(pure_tmp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&pure_tmp);
+            return Ok(());
+        }
+    }
+
+    if num_seqs == 0 || sprint_wire_len + 8 >= block_len {
+        enc.pvlz_rapid_tok_wire = tok_wire;
+        out.push(0);
+        out.extend_from_slice(&(block_len as u32).to_le_bytes());
+        out.extend_from_slice(block);
+        return Ok(());
+    }
+
+    out.reserve(sprint_wire_len);
+    out.push(10);
+    out.extend_from_slice(&(block_len as u32).to_le_bytes());
+    out.extend_from_slice(&(num_seqs as u32).to_le_bytes());
+    out.extend_from_slice(&(lit_total as u32).to_le_bytes());
+    out.extend_from_slice(&(enc.extra_len_buf.len() as u32).to_le_bytes());
+    out.push(lit_mode);
+    out.extend_from_slice(&(lit_wire_len as u32).to_le_bytes());
+    if lit_mode == 1 {
+        out.extend_from_slice(&enc.stream_tmp);
+    } else {
+        out.extend_from_slice(&enc.literals);
+    }
+    out.push(tok_mode);
+    out.extend_from_slice(&(tok_wire_len as u32).to_le_bytes());
+    if tok_mode == 1 {
+        out.extend_from_slice(&tok_wire);
+    } else {
+        out.extend_from_slice(&enc.seq_tok_buf);
+    }
+    out.extend_from_slice(&enc.extra_len_buf);
+    out.extend_from_slice(&enc.raw_bits_buf);
+    enc.pvlz_rapid_tok_wire = tok_wire;
+    Ok(())
+}
+
+/// Zero-cost stream cursor shared between packed `PVLZ mode = 10` and split-stream `transform`.
 pub(crate) trait RapidExecCursor {
     /// Loads the next 4 match offsets (`>= 1`).
     ///
@@ -773,6 +1203,102 @@ pub(crate) trait RapidExecCursor {
     unsafe fn try_single_ov(&mut self, ll4: usize, ml4: usize) -> Option<(usize, usize)>;
 }
 
+struct PackedRapidCursor {
+    offs_p: *const u8,
+    el_p: *const u8,
+    safe_el_end: *const u8,
+}
+
+impl RapidExecCursor for PackedRapidCursor {
+    #[inline(always)]
+    unsafe fn load_off4(&self) -> [usize; 4] {
+        let o4 = unsafe { read_u64_le_ptr(self.offs_p) };
+        [
+            ((o4 & 0xFFFF) as usize) + 1,
+            (((o4 >> 16) & 0xFFFF) as usize) + 1,
+            (((o4 >> 32) & 0xFFFF) as usize) + 1,
+            (((o4 >> 48) & 0xFFFF) as usize) + 1,
+        ]
+    }
+
+    #[inline(always)]
+    unsafe fn advance_off(&mut self, n: usize) {
+        self.offs_p = unsafe { self.offs_p.add(n * 2) };
+    }
+
+    #[inline(always)]
+    unsafe fn load_off1(&self) -> usize {
+        usize::from(u16::from_le_bytes(unsafe {
+            *(self.offs_p.cast::<[u8; 2]>())
+        })) + 1
+    }
+
+    #[inline(always)]
+    unsafe fn can_batch_1b_overflow(&self) -> bool {
+        unsafe {
+            if self.safe_el_end.offset_from(self.el_p) < 8 {
+                return false;
+            }
+            let e8 = read_u64_le_ptr(self.el_p);
+            let inv_e = !e8;
+            (inv_e.wrapping_sub(0x0101_0101_0101_0101) & !inv_e & 0x8080_8080_8080_8080) == 0
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn next_ll_ov(&mut self, is_ov: usize) -> usize {
+        unsafe {
+            let v = is_ov * usize::from(*self.el_p);
+            self.el_p = self.el_p.add(is_ov);
+            v
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn next_ml_ov(&mut self, is_ov: usize) -> usize {
+        unsafe {
+            let v = is_ov * usize::from(*self.el_p);
+            self.el_p = self.el_p.add(is_ov);
+            v
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn try_single_ov(&mut self, ll4: usize, ml4: usize) -> Option<(usize, usize)> {
+        unsafe {
+            if self.el_p >= self.safe_el_end {
+                return None;
+            }
+            let mut next_el = self.el_p;
+            let ll = if ll4 < 15 {
+                ll4
+            } else {
+                let b = usize::from(*next_el);
+                if b == 255 {
+                    return None;
+                }
+                next_el = next_el.add(1);
+                15 + b
+            };
+            let ml = MIN_MATCH
+                + if ml4 < 15 {
+                    ml4
+                } else {
+                    let b = usize::from(*next_el);
+                    if b == 255 {
+                        return None;
+                    }
+                    next_el = next_el.add(1);
+                    15 + b
+                };
+            self.el_p = next_el;
+            Some((ll, ml))
+        }
+    }
+}
+
+#[inline(never)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) unsafe fn exec_pvlz_rapid_fast<const CHECK_OFF: bool, C: RapidExecCursor>(
     out_base: *mut u8,
     out_len: usize,
@@ -945,4 +1471,244 @@ pub(crate) unsafe fn exec_pvlz_rapid_fast<const CHECK_OFF: bool, C: RapidExecCur
         }
         (out_p, lit_p, tok_p, true)
     }
+}
+
+pub(crate) fn decode_pvlz_rapid_block(
+    bwire: &[u8],
+    block_raw_len: usize,
+    dec: &mut Decoder,
+    out: &mut [u8],
+    out_start: usize,
+) -> Result<usize> {
+    lz_ensure!(bwire.len() >= 27, "Truncated PVLZ Rapid header");
+    let num_seqs = u32::from_le_bytes([bwire[5], bwire[6], bwire[7], bwire[8]]) as usize;
+    let lit_total = u32::from_le_bytes([bwire[9], bwire[10], bwire[11], bwire[12]]) as usize;
+    let el_len = u32::from_le_bytes([bwire[13], bwire[14], bwire[15], bwire[16]]) as usize;
+    let mut cur = 17usize;
+
+    let lit_mode = bwire[cur];
+    let lit_wire_len = u32::from_le_bytes([
+        bwire[cur + 1],
+        bwire[cur + 2],
+        bwire[cur + 3],
+        bwire[cur + 4],
+    ]) as usize;
+    cur += 5;
+    lz_ensure!(
+        cur + lit_wire_len <= bwire.len(),
+        "Truncated PVLZ Rapid lits"
+    );
+    let lit_wire_start = cur;
+    cur += lit_wire_len;
+
+    lz_ensure!(cur + 5 <= bwire.len(), "Truncated PVLZ Rapid tok hdr");
+    let tok_mode = bwire[cur];
+    let tok_wire_len = u32::from_le_bytes([
+        bwire[cur + 1],
+        bwire[cur + 2],
+        bwire[cur + 3],
+        bwire[cur + 4],
+    ]) as usize;
+    cur += 5;
+    lz_ensure!(
+        cur + tok_wire_len <= bwire.len(),
+        "Truncated PVLZ Rapid toks"
+    );
+    let tok_wire_start = cur;
+    cur += tok_wire_len;
+
+    let el_start = cur;
+    let offs_start = el_start
+        .checked_add(el_len)
+        .ok_or_else(|| lz_err!("PVLZ Rapid el overflow"))?;
+    let end_wire = num_seqs
+        .checked_mul(2)
+        .and_then(|o| offs_start.checked_add(o))
+        .ok_or_else(|| lz_err!("PVLZ Rapid offs overflow"))?;
+    lz_ensure!(
+        num_seqs >= 1 && end_wire <= bwire.len(),
+        "Truncated PVLZ Rapid payload"
+    );
+    lz_ensure!(
+        lit_total <= block_raw_len && num_seqs <= block_raw_len,
+        "PVLZ Rapid literal/sequence count exceeds block size"
+    );
+
+    let t_dl = sp_now!();
+    let lits_padded: &[u8] = if lit_mode == 0
+        && lit_wire_len == lit_total
+        && lit_wire_start + lit_total + 32 <= end_wire
+    {
+        &bwire[lit_wire_start..end_wire]
+    } else if lit_mode == 0 {
+        lz_ensure_eq!(lit_wire_len, lit_total, "PVLZ Rapid raw lit mismatch");
+        let need = lit_total + WILDCOPY_SLACK;
+        if dec.lit_buf.len() < need {
+            dec.lit_buf.resize(need, 0);
+        }
+        dec.lit_buf[..lit_total]
+            .copy_from_slice(&bwire[lit_wire_start..lit_wire_start + lit_total]);
+        &dec.lit_buf[..need]
+    } else {
+        let need = lit_total + WILDCOPY_SLACK;
+        if dec.lit_buf.len() < need {
+            dec.lit_buf.resize(need, 0);
+        }
+        let d = dec.byte_dec.decompress_into(
+            &bwire[lit_wire_start..lit_wire_start + lit_wire_len],
+            &mut dec.lit_buf[..lit_total],
+        )?;
+        lz_ensure_eq!(d, lit_total, "PVLZ Rapid PIVCO lit mismatch");
+        &dec.lit_buf[..need]
+    };
+    sp_add!(DEC_ENT_LIT, t_dl);
+
+    let t_dt = sp_now!();
+    let toks: &[u8] = if tok_mode == 0 {
+        lz_ensure_eq!(tok_wire_len, num_seqs, "PVLZ Rapid raw tok mismatch");
+        &bwire[tok_wire_start..tok_wire_start + num_seqs]
+    } else {
+        if dec.tok_buf.len() < num_seqs + WILDCOPY_SLACK {
+            dec.tok_buf.resize(num_seqs + WILDCOPY_SLACK, 0);
+        }
+        let d = dec.byte_dec.decompress_into(
+            &bwire[tok_wire_start..tok_wire_start + tok_wire_len],
+            &mut dec.tok_buf[..num_seqs],
+        )?;
+        lz_ensure_eq!(d, num_seqs, "PVLZ Rapid PIVCO tok mismatch");
+        &dec.tok_buf[..num_seqs]
+    };
+    sp_add!(DEC_ENT_TOK, t_dt);
+
+    let t_ex = sp_now!();
+    let extra_len = &bwire[el_start..offs_start];
+    let offs_bytes = &bwire[offs_start..end_wire];
+    let out_block_end = out_start + block_raw_len;
+    let out_len = out.len();
+    let lit_base = lits_padded.as_ptr();
+    let tok_base = toks.as_ptr();
+    let offs_base = offs_bytes.as_ptr();
+    let el_base = extra_len.as_ptr();
+
+    let mut lit_rel = 0usize;
+    let mut out_pos = out_start;
+    let mut el_pos = 0usize;
+    let mut i = 0usize;
+
+    let fast_out_limit = out_block_end.saturating_sub(580);
+    let fast_lit_limit = lit_total
+        .saturating_sub(288)
+        .min(lits_padded.len().saturating_sub(288));
+    let safe_el_limit = el_len.saturating_sub(2);
+
+    while i < num_seqs {
+        if out_pos < fast_out_limit && lit_rel < fast_lit_limit {
+            // Reacquire `out_base` on each fast-path entry so mutable reborrows of `out`
+            // in the scalar fallback never invalidate a cached raw pointer under Stacked Borrows.
+            let out_base = out.as_mut_ptr();
+            let mut cursor = unsafe {
+                PackedRapidCursor {
+                    offs_p: offs_base.add(i * 2),
+                    el_p: el_base.add(el_pos),
+                    safe_el_end: el_base.add(safe_el_limit),
+                }
+            };
+            let (new_out_p, new_lit_p, new_tok_p, ok) = if out_pos >= 65_536 {
+                unsafe {
+                    exec_pvlz_rapid_fast::<false, _>(
+                        out_base,
+                        out_len,
+                        out_base.add(out_pos),
+                        out_base.add(fast_out_limit),
+                        lit_base.add(lit_rel),
+                        lit_base.add(fast_lit_limit),
+                        tok_base.add(i),
+                        tok_base.add(num_seqs),
+                        &mut cursor,
+                    )
+                }
+            } else {
+                let checked_lim = fast_out_limit.min(65_536);
+                unsafe {
+                    exec_pvlz_rapid_fast::<true, _>(
+                        out_base,
+                        out_len,
+                        out_base.add(out_pos),
+                        out_base.add(checked_lim),
+                        lit_base.add(lit_rel),
+                        lit_base.add(fast_lit_limit),
+                        tok_base.add(i),
+                        tok_base.add(num_seqs),
+                        &mut cursor,
+                    )
+                }
+            };
+            lz_ensure!(ok, "Invalid PVLZ Rapid offset");
+            out_pos = unsafe { new_out_p.offset_from(out_base) as usize };
+            lit_rel = unsafe { new_lit_p.offset_from(lit_base) as usize };
+            i = unsafe { new_tok_p.offset_from(tok_base) as usize };
+            el_pos = unsafe { cursor.el_p.offset_from(el_base) as usize };
+            if i == num_seqs {
+                break;
+            }
+            if out_pos >= 65_536
+                && out_pos < fast_out_limit
+                && lit_rel < fast_lit_limit
+                && el_pos < safe_el_limit
+                && extra_len[el_pos] != 255
+                && extra_len[el_pos + 1] != 255
+            {
+                continue;
+            }
+        }
+
+        let tok = toks[i];
+        let off = usize::from(u16::from_le_bytes([
+            offs_bytes[i * 2],
+            offs_bytes[i * 2 + 1],
+        ])) + 1;
+        let ll4 = usize::from(tok >> 4);
+        let ml4 = usize::from(tok & 0x0F);
+        let ll = if ll4 < 15 {
+            ll4
+        } else {
+            read_rapid_len_overflow(extra_len, &mut el_pos)?
+        };
+        let ml_extra = if ml4 < 15 {
+            ml4
+        } else {
+            read_rapid_len_overflow(extra_len, &mut el_pos)?
+        };
+        let ml = MIN_MATCH
+            .checked_add(ml_extra)
+            .ok_or_else(|| lz_err!("PVLZ Rapid ml overflow"))?;
+        let m_pos = out_pos
+            .checked_add(ll)
+            .ok_or_else(|| lz_err!("PVLZ Rapid ll overflow"))?;
+        let next_out = m_pos
+            .checked_add(ml)
+            .ok_or_else(|| lz_err!("PVLZ Rapid ml overflow"))?;
+        lz_ensure!(
+            off <= m_pos && next_out <= out_block_end && lit_rel + ll <= lit_total,
+            "Invalid PVLZ Rapid sequence"
+        );
+        if ll > 0 {
+            copy_padded_to_out(out, out_pos, lits_padded, lit_rel, ll);
+            lit_rel += ll;
+        }
+        copy_window_match(out, m_pos, off, ml);
+        out_pos = next_out;
+        i += 1;
+    }
+
+    let rem_lit = lit_total
+        .checked_sub(lit_rel)
+        .ok_or_else(|| lz_err!("PVLZ Rapid literal overrun"))?;
+    lz_ensure!(
+        el_pos == extra_len.len() && out_pos + rem_lit == out_block_end,
+        "PVLZ Rapid trailing literal mismatch"
+    );
+    copy_padded_to_out(out, out_pos, lits_padded, lit_rel, rem_lit);
+    sp_add!(DEC_LZ_EXEC, t_ex);
+    Ok(block_raw_len)
 }
